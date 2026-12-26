@@ -55,9 +55,14 @@ jobs:
           patch(vars_java, r"APP_ID = \d+;", f"APP_ID = {api_id};")
           patch(vars_java, r'(?<![A-Z_])APP_HASH = "[0-9a-f]+";', f'APP_HASH = "{api_hash}";')
 
-          strings = "TMessagesProj/src/main/res/values/strings.xml"
-          patch(strings, r'<string name="AppName">[^<]*</string>', '<string name="AppName">Vortex</string>')
-          patch(strings, r'<string name="AppNameBeta">[^<]*</string>', '<string name="AppNameBeta">Vortex Beta</string>')
+          # the app name in every language
+          patch("TMessagesProj/src/main/res/values/strings.xml",
+                r'<string name="AppName">[^<]*</string>', '<string name="AppName">Vortex</string>')
+          for f in Path("TMessagesProj/src/main/res").glob("values*/strings.xml"):
+              text = f.read_text(encoding="utf-8")
+              text = re.sub(r'(<string name="AppName">)[^<]*(</string>)', r"\1Vortex\2", text)
+              text = re.sub(r'(<string name="AppNameBeta">)[^<]*(</string>)', r"\1Vortex Beta\2", text)
+              f.write_text(text, encoding="utf-8")
 
           patch("gradle.properties", r"APP_PACKAGE=\S+", f"APP_PACKAGE={PKG}")
           patch("TMessagesProj_App/google-services.json",
@@ -105,7 +110,7 @@ jobs:
 
       - name: Add swap memory
         run: |
-          sudo fallocate -l 8G /vortex.swap
+          sudo fallocate -l 4G /vortex.swap
           sudo chmod 600 /vortex.swap
           sudo mkswap /vortex.swap
           sudo swapon /vortex.swap
@@ -118,3 +123,5 @@ jobs:
           name: Vortex-apk
           path: TMessagesProj_App/build/outputs/apk/**/*.apk
           if-no-files-found: error
+defaults:
+  
