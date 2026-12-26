@@ -1,0 +1,120 @@
+name: Build Vortex
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk
+
+      - name: Get official Telegram 13.4.6
+        uses: actions/checkout@v5
+        with:
+          repository: DrKLO/Telegram
+          ref: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK and NDK
+        run: |
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK" --licenses > /dev/null
+          "$SDK" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Turn Telegram into Vortex
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          cat > vortex.py <<'PY'
+          import math, os, re
+          from pathlib import Path
+
+          PKG = "com.davidmusevic2.vortex"
+          api_id = os.environ.get("API_ID", "").strip()
+          api_hash = os.environ.get("API_HASH", "").strip()
+          if not api_id.isdigit() or not re.fullmatch(r"[0-9a-f]{32}", api_hash):
+              raise SystemExit("Add secrets API_ID and API_HASH in repository settings")
+
+          def patch(path, pattern, new):
+              p = Path(path)
+              text, n = re.subn(pattern, lambda m: new, p.read_text(encoding="utf-8"))
+              if n == 0:
+                  raise SystemExit(f"Nothing to patch: {path}: {pattern}")
+              p.write_text(text, encoding="utf-8")
+
+          vars_java = "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          patch(vars_java, r"APP_ID = \d+;", f"APP_ID = {api_id};")
+          patch(vars_java, r'(?<![A-Z_])APP_HASH = "[0-9a-f]+";', f'APP_HASH = "{api_hash}";')
+
+          strings = "TMessagesProj/src/main/res/values/strings.xml"
+          patch(strings, r'<string name="AppName">[^<]*</string>', '<string name="AppName">Vortex</string>')
+          patch(strings, r'<string name="AppNameBeta">[^<]*</string>', '<string name="AppNameBeta">Vortex Beta</string>')
+
+          patch("gradle.properties", r"APP_PACKAGE=\S+", f"APP_PACKAGE={PKG}")
+          patch("TMessagesProj_App/google-services.json",
+                r'"package_name": "org\.telegram\.messenger"', f'"package_name": "{PKG}"')
+
+          # build only for modern phones (arm64): much faster
+          abis = r'abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"'
+          patch("TMessagesProj_App/build.gradle", abis, 'abiFilters "arm64-v8a"')
+          patch("TMessagesProj/build.gradle", r"defaultConfig \{\n        minSdk 23",
+                'defaultConfig {\n        ndk { abiFilters "arm64-v8a" }\n        minSdk 23')
+
+          # new icon: three-arm vortex on a violet-blue gradient
+          def arm(k):
+              pts = []
+              for i in range(41):
+                  t = i / 40
+                  r = 5 + 23 * t
+                  a = k * 2 * math.pi / 3 + t * 1.45 * math.pi
+                  pts.append(f"{54 + r * math.cos(a):.2f},{54 + r * math.sin(a):.2f}")
+              return "M" + " L".join(pts)
+
+          head = ('<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+                  'android:width="108dp" android:height="108dp" '
+                  'android:viewportWidth="108" android:viewportHeight="108">')
+          fg = head + "".join(
+              f'<path android:pathData="{arm(k)}" android:strokeColor="{c}" '
+              'android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>'
+              for k, c in enumerate(["#FFFFFF", "#8EF6FF", "#E0B3FF"])) + "</vector>"
+          bg = ('<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                '<gradient android:angle="315" android:startColor="#7B2FF7" '
+                'android:centerColor="#3A1C9E" android:endColor="#0B1030"/></shape>')
+          icon = ('<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  '<background android:drawable="@drawable/vortex_bg"/>'
+                  '<foreground android:drawable="@drawable/vortex_fg"/>'
+                  '<monochrome android:drawable="@drawable/vortex_fg"/></adaptive-icon>')
+
+          res = Path("TMessagesProj/src/main/res")
+          (res / "drawable/vortex_fg.xml").write_text(fg)
+          (res / "drawable/vortex_bg.xml").write_text(bg)
+          for name in ("ic_launcher", "ic_launcher_round"):
+              (res / f"mipmap-anydpi-v26/{name}.xml").write_text(icon)
+          print("Vortex patches applied")
+          PY
+          python3 vortex.py
+
+      - name: Add swap memory
+        run: |
+          sudo fallocate -l 8G /vortex.swap
+          sudo chmod 600 /vortex.swap
+          sudo mkswap /vortex.swap
+          sudo swapon /vortex.swap
+
+      - name: Build APK
+        run: ./gradlew :TMessagesProj_App:assembleAfatRelease --stacktrace
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Vortex-apk
+          path: TMessagesProj_App/build/outputs/apk/**/*.apk
+          if-no-files-found: error
