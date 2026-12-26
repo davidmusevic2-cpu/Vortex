@@ -22,6 +22,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+          cache: gradle
 
       - name: Install Android SDK and NDK
         run: |
@@ -104,6 +105,39 @@ jobs:
           (res / "drawable/vortex_bg.xml").write_text(bg)
           for name in ("ic_launcher", "ic_launcher_round"):
               (res / f"mipmap-anydpi-v26/{name}.xml").write_text(icon)
+          ui = "TMessagesProj/src/main/java/org/telegram/ui/"
+          # first launch: dark theme
+          patch(ui + "ActionBar/Theme.java",
+                r"applyingTheme = defaultTheme;(?=\s*\} else \{\s*currentDayTheme)",
+                'applyingTheme = themesDict.get("Dark Blue");')
+          intro = ui + "IntroActivity.java"
+          patch(intro, r"titles\[0\] = ssb;", 'titles[0] = "Vortex";')
+          # evening gradient behind the start screen
+          patch(intro, r"fragmentView\.setBackgroundColor\(Theme\.getColor\(Theme\.key_windowBackgroundWhite\)\);",
+                "fragmentView.setBackground(Theme.isCurrentThemeDark()"
+                " ? new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,"
+                " new int[]{0xff0b1030, 0xff2a1458, 0xff6b2c6e})"
+                " : new android.graphics.drawable.ColorDrawable(Theme.getColor(Theme.key_windowBackgroundWhite)));")
+          # Vortex logo with animation instead of the paper plane
+          patch(intro, r"TextureView textureView = new TextureView\(context\);", """TextureView textureView = new TextureView(context);
+                  textureView.setAlpha(0f);
+                  final android.widget.ImageView vortexLogo = new android.widget.ImageView(context);
+                  android.graphics.drawable.GradientDrawable circle = new android.graphics.drawable.GradientDrawable(
+                          android.graphics.drawable.GradientDrawable.Orientation.TL_BR, new int[]{0xff7b2ff7, 0xff3a1c9e, 0xff0b1030});
+                  circle.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                  vortexLogo.setBackground(circle);
+                  vortexLogo.setImageResource(R.drawable.vortex_fg);
+                  vortexLogo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                  frameLayout2.addView(vortexLogo, LayoutHelper.createFrame(150, 150, Gravity.CENTER));
+                  vortexLogo.setScaleX(0f);
+                  vortexLogo.setScaleY(0f);
+                  vortexLogo.animate().scaleX(1f).scaleY(1f).setDuration(900)
+                          .setInterpolator(new android.view.animation.OvershootInterpolator()).start();
+                  android.animation.ObjectAnimator spin = android.animation.ObjectAnimator.ofFloat(vortexLogo, "rotation", 0f, -360f);
+                  spin.setDuration(7000);
+                  spin.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                  spin.setInterpolator(new android.view.animation.LinearInterpolator());
+                  spin.start();""")
           print("Vortex patches applied")
           PY
           python3 vortex.py
@@ -116,11 +150,10 @@ jobs:
           sudo swapon /vortex.swap
 
       - name: Build APK
-        run: ./gradlew :TMessagesProj_App:assembleAfatRelease --stacktrace
+        run: ./gradlew :TMessagesProj_App:assembleAfatRelease --build-cache --stacktrace
 
       - uses: actions/upload-artifact@v6
         with:
           name: Vortex-apk
           path: TMessagesProj_App/build/outputs/apk/**/*.apk
           if-no-files-found: error
-  
