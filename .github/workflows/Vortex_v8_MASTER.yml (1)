@@ -1,0 +1,616 @@
+project:
+  name: Vortex
+  platform: Android
+  base_client: Telegram Android
+  design_reference:
+  - AyuGram
+  - exteraGram
+  target: A polished, highly configurable Telegram-based Android client
+  language_defaults:
+  - uk
+  - ru
+  - en
+  visual_identity:
+    style: dark premium, modern Material 3, violet-blue neon
+    primary_colors:
+    - '#7B2FF7'
+    - '#3A1C9E'
+    - '#0B1030'
+    accent_colors:
+    - '#8EF6FF'
+    - '#E0B3FF'
+    - '#FF4FD8'
+    surfaces: dark graphite glass with adjustable opacity
+    typography: system font by default; optional bundled font families
+  implementation_rules:
+  - Do not present a setting as functional unless its behavior is implemented and tested.
+  - Use persistent preferences with migration and safe defaults.
+  - Every setting must have a clear description, reset option, and immediate preview where possible.
+  - Do not break Telegram login, calls, notifications, media playback, or message synchronization.
+  - Do not hardcode API_ID, API_HASH, signing keys, passwords, or tokens.
+  - Use user-owned API credentials stored as repository secrets; never commit credentials.
+  - Keep Telegram and upstream third-party licenses and attribution.
+  - Do not bypass disappearing-media protections, secret-chat screenshot protections, or other users' privacy expectations.
+  - Do not implement tools for secretly accessing another person's private/deleted content.
+  - Do not claim that local visual Premium effects grant Telegram server-side Premium.
+  - Before editing source, inspect the exact pinned upstream commit and save a patch report listing each changed
+    file and match count.
+  - Patch operations must assert the exact expected number of matches; fail if a source anchor is missing or duplicated.
+  - Keep custom code in dedicated Vortex classes where possible instead of repeatedly rewriting large upstream files.
+  - Do not overwrite the same generated Java source file in multiple stages; generate it once from a single template.
+  - Add preference key constants, typed getters/setters, default values, and migration/version handling.
+  - Every UI control must be wired to a real behavior or visibly marked as planned/disabled; never ship decorative
+    switches that do nothing.
+  - Use Android lifecycle-aware animation and cancel animators when views stop or detach.
+  - Run a clean build from a fresh checkout; do not rely on Gradle caches for the only successful build.
+  - Produce a build manifest containing upstream commit, app version, package ID, ABI, SDK/NDK/Gradle versions,
+    and artifact SHA-256.
+  - Use GitHub Actions permissions with least privilege and pin third-party actions to reviewed immutable versions
+    or commit SHAs.
+  version: '8.0'
+  quality_target: production-minded implementation; no fake controls or unverified build claims
+  deliverable_type: master implementation specification for a coding agent/developer; not an executable GitHub Actions
+    workflow
+source_review:
+  supplied_files:
+  - file: vortex-v5.yml
+    role: GitHub Actions workflow that patches Telegram source and builds an APK
+    status: reviewed
+  - file: vortex-v6.yml
+    role: newer GitHub Actions workflow with additional Vortex patches
+    status: reviewed
+  baseline_decision: Use v6 as the starting point; do not merge v5 over it blindly.
+  findings:
+  - v6 includes a custom Vortex settings screen and a violet-blue launcher identity.
+  - The supplied code contains controls for avatar shape, message font, seconds in timestamps, hiding the phone
+    number in local settings, keeping the screen awake, hiding stories, hiding the floating action button, and a
+    snow effect.
+  - Some controls are UI/preferences only or depend on fragile source-code text replacements; verify actual behavior
+    before calling them complete.
+  - The same settings are inserted more than once in places in v6; deduplicate them.
+  - The patcher aborts when a source-code anchor is not found; replace fragile regex-only patching with version-checked
+    patches and clear diagnostics.
+  - The supplied workflow pins a Telegram source commit and uses Android SDK/NDK versions; verify that the commit,
+    Gradle plugin, SDK, NDK, and build task are mutually compatible before building.
+  - The workflow builds only arm64; decide whether a universal or armv7 build is required.
+  - The supplied files do not prove that the APK currently builds successfully.
+  required_prebuild_checks:
+  - Validate YAML syntax.
+  - Check out the exact pinned source commit.
+  - Verify every patch anchor occurs exactly the expected number of times.
+  - Compile after each logical patch group.
+  - Run Android lint and unit tests where available.
+  - Install and smoke-test the APK on a real Android device.
+  - Verify login, chats, media, calls, push notifications, themes, and settings persistence.
+  validation_performed:
+    v5_yaml_syntax: passed
+    v6_yaml_syntax: passed
+    embedded_python_syntax: passed for both workflows
+    full_android_build: not run; requires GitHub Actions/Android build environment
+    device_testing: not run; no APK produced in this review
+  critical_issues_to_fix_before_release:
+  - The patch helper only fails when zero matches are found; it does not reject multiple matches. Replace it with
+    exact-count patching and report expected versus actual counts.
+  - The VortexSettingsActivity source is written more than once in the v6 patch script. Consolidate it into one
+    authoritative implementation so earlier UI code is not silently overwritten.
+  - Several source modifications depend on exact upstream text fragments. Pinning a commit helps, but every patch
+    still needs an expected match count, context validation, and a clean failure message.
+  - The v6 workflow has no automated tests proving each switch changes the behavior it claims to change. Add unit/smoke
+    tests or mark the setting experimental until verified.
+  - The current avatar shape/radius, font, title, launcher icon, story visibility, floating button, snow, and screen-awake
+    controls must be checked end-to-end; a visible preference alone is not proof of implementation.
+  - The current build targets arm64 only. Document this limitation and decide whether to add armv7 or universal
+    APK variants based on supported devices.
+  - Verify that google-services.json exists and matches the custom package ID; do not silently rewrite unrelated
+    Firebase configuration.
+  - Review the custom crash handler for safe chaining and avoid persisting sensitive data in crash reports. Provide
+    a clear local-delete control.
+  - Avoid an infinite rotating logo animation on the login screen by default; provide reduced-motion support and
+    stop animations when the view is not visible.
+  - Do not use a blind Runtime.exit restart path without verifying the app lifecycle and state restoration.
+  - Do not describe locally hiding a phone number as changing Telegram account privacy; label it as local screen
+    masking only.
+  - Do not label local premium-like UI as Telegram Premium or imply that it grants server-side Premium features.
+features:
+- id: VX001
+  name: Configurable read-receipt privacy
+  category: privacy
+  priority: high
+  description: Expose supported privacy controls clearly and explain their effect.
+  status: planned
+- id: VX002
+  name: Online-status privacy shortcuts
+  category: privacy
+  priority: high
+  description: Shortcuts to Telegram's standard last-seen and online privacy settings.
+  status: planned
+- id: VX003
+  name: Typing-indicator privacy controls
+  category: privacy
+  priority: medium
+  description: Use only supported client/server behavior; show when a setting cannot be guaranteed.
+  status: planned
+- id: VX004
+  name: Streamer mode
+  category: privacy
+  priority: high
+  description: Locally mask phone number, usernames, chat previews, and notification content in the app UI.
+  status: partial
+- id: VX005
+  name: One-tap hide sensitive previews
+  category: privacy
+  priority: high
+  description: Hide message text in app switcher previews and optional notification previews.
+  status: planned
+- id: VX006
+  name: Per-chat notification privacy
+  category: privacy
+  priority: medium
+  description: Quick access to notification preview and mute settings for each chat.
+  status: planned
+- id: VX007
+  name: Local app lock
+  category: privacy
+  priority: high
+  description: Optional app PIN or biometric lock with configurable auto-lock delay.
+  status: planned
+- id: VX008
+  name: Lock-screen privacy
+  category: privacy
+  priority: medium
+  description: Offer Android notification privacy guidance and safe local preview defaults.
+  status: planned
+- id: VX009
+  name: Privacy dashboard
+  category: privacy
+  priority: medium
+  description: A single page linking to phone number, profile photo, calls, groups, and last-seen privacy settings.
+  status: planned
+- id: VX010
+  name: Privacy status indicator
+  category: privacy
+  priority: low
+  description: Show which local privacy protections are enabled.
+  status: planned
+- id: VX011
+  name: Chat folders manager
+  category: chats
+  priority: high
+  description: Create, reorder, rename, and customize chat folders.
+  status: planned
+- id: VX012
+  name: Advanced chat filters
+  category: chats
+  priority: high
+  description: Filter by unread, muted, personal, groups, channels, bots, and archived.
+  status: planned
+- id: VX013
+  name: Per-chat appearance
+  category: chats
+  priority: high
+  description: Optional per-chat wallpaper, bubble style, and accent color.
+  status: planned
+- id: VX014
+  name: Custom edited/deleted labels
+  category: chats
+  priority: medium
+  description: Customize labels for message states that Telegram already exposes to the client.
+  status: planned
+- id: VX015
+  name: Message export
+  category: chats
+  priority: medium
+  description: Export user-accessible chat history using supported Telegram data and clear consent.
+  status: planned
+- id: VX016
+  name: Save message as image
+  category: chats
+  priority: medium
+  description: Create a shareable image from a message with optional date and sender labels.
+  status: planned
+- id: VX017
+  name: Quick copy controls
+  category: chats
+  priority: medium
+  description: Copy text, link, username, or message link through a compact action menu.
+  status: planned
+- id: VX018
+  name: Advanced message search
+  category: chats
+  priority: high
+  description: Search by sender, date range, media type, and text.
+  status: planned
+- id: VX019
+  name: Pinned-message overview
+  category: chats
+  priority: medium
+  description: A unified view of pinned messages in the current chat.
+  status: planned
+- id: VX020
+  name: Draft manager
+  category: chats
+  priority: medium
+  description: Find and manage drafts across chats without changing their contents unexpectedly.
+  status: planned
+- id: VX021
+  name: Download manager
+  category: media
+  priority: high
+  description: Queue, pause, resume, and inspect downloads using supported Telegram APIs.
+  status: planned
+- id: VX022
+  name: Upload queue
+  category: media
+  priority: medium
+  description: Show upload progress and allow supported cancellation.
+  status: planned
+- id: VX023
+  name: Media auto-download profiles
+  category: media
+  priority: high
+  description: Separate Wi-Fi, mobile-data, and roaming preferences.
+  status: planned
+- id: VX024
+  name: Media quality presets
+  category: media
+  priority: medium
+  description: Offer clear presets for sending photos and videos.
+  status: planned
+- id: VX025
+  name: Built-in PDF viewer
+  category: media
+  priority: medium
+  description: Preview PDFs in-app where supported.
+  status: planned
+- id: VX026
+  name: SVG preview
+  category: media
+  priority: low
+  description: Preview SVG files safely in chats and shared media.
+  status: planned
+- id: VX027
+  name: Redesigned music player
+  category: media
+  priority: high
+  description: Material-style player with queue, cover art, seek bar, and lyrics provider slots.
+  status: planned
+- id: VX028
+  name: Voice-to-text
+  category: productivity
+  priority: medium
+  description: Optional on-device or clearly disclosed speech recognition.
+  status: planned
+- id: VX029
+  name: Message translation
+  category: productivity
+  priority: high
+  description: Translate selected text while preserving paragraph and basic formatting.
+  status: planned
+- id: VX030
+  name: Built-in browser
+  category: productivity
+  priority: low
+  description: Open links in an optional browser view with clear domain and permission indicators.
+  status: planned
+- id: VX031
+  name: Theme studio
+  category: appearance
+  priority: high
+  description: Create, edit, preview, import, and export color themes.
+  status: planned
+- id: VX032
+  name: Material You dynamic colors
+  category: appearance
+  priority: high
+  description: Use Android wallpaper-derived colors on supported Android versions.
+  status: planned
+- id: VX033
+  name: Gradient themes
+  category: appearance
+  priority: medium
+  description: Set gradient backgrounds and accent colors.
+  status: planned
+- id: VX034
+  name: Chat wallpaper gallery
+  category: appearance
+  priority: high
+  description: Choose built-in, solid, gradient, or personal wallpapers.
+  status: planned
+- id: VX035
+  name: Bubble customization
+  category: appearance
+  priority: high
+  description: Adjust message corner radius, spacing, and bubble opacity.
+  status: planned
+- id: VX036
+  name: Avatar shape selector
+  category: appearance
+  priority: high
+  description: Circle, squircle, rounded square, and square.
+  status: partial
+- id: VX037
+  name: Font family selector
+  category: appearance
+  priority: high
+  description: Choose supported font families and preview them.
+  status: partial
+- id: VX038
+  name: Font size and weight
+  category: appearance
+  priority: high
+  description: Adjust chat text size and weight independently of Android system scaling.
+  status: planned
+- id: VX039
+  name: Icon pack selector
+  category: appearance
+  priority: medium
+  description: Apply supported launcher and in-app icon packs.
+  status: planned
+- id: VX040
+  name: Alternative app icons
+  category: appearance
+  priority: medium
+  description: Vortex Violet, Ocean, Gold, Mint, Mono, and original.
+  status: partial
+- id: VX041
+  name: Timestamp seconds
+  category: advanced
+  priority: low
+  description: Optional HH:mm:ss timestamp display.
+  status: partial
+- id: VX042
+  name: Hide stories row
+  category: chats
+  priority: medium
+  description: Hide the stories row in the chat list.
+  status: partial
+- id: VX043
+  name: Hide floating action button
+  category: appearance
+  priority: low
+  description: Hide the new-message floating button.
+  status: partial
+- id: VX044
+  name: Snow header effect
+  category: appearance
+  priority: low
+  description: Optional lightweight decorative snow animation.
+  status: partial
+- id: VX045
+  name: System emoji preference
+  category: appearance
+  priority: medium
+  description: Use system emoji where supported.
+  status: planned
+- id: VX046
+  name: Keep screen awake
+  category: advanced
+  priority: low
+  description: Optional while the app is open; default off.
+  status: partial
+- id: VX047
+  name: Crash report viewer
+  category: advanced
+  priority: medium
+  description: Show local crash diagnostics with a clear copy/share action and no silent upload.
+  status: partial
+- id: VX048
+  name: Settings search
+  category: advanced
+  priority: high
+  description: Search all Vortex settings by name and description.
+  status: planned
+- id: VX049
+  name: Backup and restore preferences
+  category: advanced
+  priority: high
+  description: Export and import Vortex preferences with schema versioning.
+  status: planned
+- id: VX050
+  name: Reset by category
+  category: advanced
+  priority: medium
+  description: Reset appearance, chats, media, or privacy settings separately.
+  status: planned
+- id: VX051
+  name: Plugin manager
+  category: extensions
+  priority: medium
+  description: Show installed plugins, permissions, source, and update status; require confirmation for sensitive
+    actions.
+  status: planned
+- id: VX052
+  name: Plugin permission review
+  category: extensions
+  priority: high
+  description: Explain requested capabilities before enabling a plugin; allow revocation.
+  status: planned
+- id: VX053
+  name: Custom home-screen widgets
+  category: extensions
+  priority: low
+  description: Optional local widgets for unread count, pinned shortcuts, and selected account status.
+  status: planned
+- id: VX054
+  name: Pill Stack
+  category: extensions
+  priority: low
+  description: Optional configurable compact information widgets with user-controlled data sources.
+  status: planned
+- id: VX055
+  name: Performance profile
+  category: advanced
+  priority: high
+  description: Battery saver, balanced, and smooth-animation profiles.
+  status: planned
+visuals_and_animations:
+  principles:
+  - Animations must be short, smooth, interruptible, and disabled or reduced by Android's reduced-motion preference.
+  - Avoid continuous animations that drain battery.
+  - Every effect must have an intensity slider and a global off switch.
+  - Keep text contrast and touch targets accessible.
+  effects:
+  - id: VXA01
+    name: Vortex logo intro
+    description: Three curved arms rotate into place with a soft violet-blue glow.
+  - id: VXA02
+    name: Gradient title shimmer
+    description: A subtle moving gradient across the Vortex title.
+  - id: VXA03
+    name: Glass menu entrance
+    description: Menus fade and scale in with a restrained glass surface.
+  - id: VXA04
+    name: Spring press feedback
+    description: Buttons compress slightly and spring back.
+  - id: VXA05
+    name: Chat list item transition
+    description: Smooth movement when chats are reordered or folders change.
+  - id: VXA06
+    name: Unread badge pop
+    description: A short scale/fade when unread count changes.
+  - id: VXA07
+    name: Typing dots
+    description: Three subtle dots using the selected accent color.
+  - id: VXA08
+    name: Message send motion
+    description: A brief fade/slide for the sender's own outgoing message.
+  - id: VXA09
+    name: Reaction burst
+    description: Small restrained particles around a selected reaction.
+  - id: VXA10
+    name: Reaction picker transition
+    description: Smooth sheet expansion with spring easing.
+  - id: VXA11
+    name: Avatar ring
+    description: Optional static or slowly pulsing accent ring; off by default.
+  - id: VXA12
+    name: Profile photo transition
+    description: Crossfade between profile photos.
+  - id: VXA13
+    name: Wallpaper parallax
+    description: Very subtle movement with an accessibility toggle.
+  - id: VXA14
+    name: Header blur
+    description: Progressive blur while scrolling, with a performance fallback.
+  - id: VXA15
+    name: Snowfall
+    description: Lightweight optional snow particles in the header only.
+  - id: VXA16
+    name: Ambient gradient
+    description: Slow low-contrast gradient movement on selected screens.
+  - id: VXA17
+    name: Music cover motion
+    description: Subtle cover zoom and color extraction while music plays.
+  - id: VXA18
+    name: Wavy seek bar
+    description: Optional animated seek bar for audio and video.
+  - id: VXA19
+    name: Settings category reveal
+    description: Rows fade in with a short stagger when opening a category.
+  - id: VXA20
+    name: Toggle transition
+    description: Smooth thumb movement and color interpolation.
+  - id: VXA21
+    name: Theme preview morph
+    description: Preview cards smoothly transition between theme palettes.
+  - id: VXA22
+    name: Icon morph
+    description: Animated transition between selected Vortex launcher icon previews.
+  - id: VXA23
+    name: Download progress ring
+    description: Animated circular progress with pause/resume state.
+  - id: VXA24
+    name: Voice waveform
+    description: Lightweight waveform animation during recording and playback.
+  - id: VXA25
+    name: Navigation bar spring
+    description: Short spring animation when changing main sections.
+settings_information_architecture:
+  root_sections:
+  - Appearance
+  - Chats
+  - Privacy
+  - Media
+  - Notifications
+  - Extensions
+  - Advanced
+  - About Vortex
+  required_controls:
+  - Search settings
+  - Preview changes
+  - Reset current section
+  - Export settings
+  - Import settings
+  - Reduce motion
+  - Disable all decorative effects
+  design:
+    layout: grouped cards with clear section headings
+    row_style: icon, title, short explanation, current value or switch
+    navigation: searchable categories with back navigation
+    preview: live preview for themes, fonts, avatars, bubbles, and icons
+security_and_privacy:
+  must_have:
+  - No credential collection outside Telegram's normal authentication flow.
+  - No hardcoded API credentials or signing secrets.
+  - No silent upload of crash logs, chat data, or diagnostics.
+  - No hidden background collection of contacts, messages, or media.
+  - Explain plugin permissions and require confirmation for sensitive operations.
+  - Use Android Keystore for local app-lock secrets where applicable.
+  - Do not claim that masking a number locally changes Telegram account privacy.
+  - Respect disappearing-media and secret-chat privacy protections.
+  excluded:
+  - Bypassing screenshot restrictions in secret chats or disappearing media.
+  - Recovering or exposing another person's deleted or expired private content.
+  - Tools that impersonate another user or falsify account identity.
+  - Undisclosed collection or transmission of user data.
+implementation_roadmap:
+  phase_1_foundation:
+  - Audit and repair v6 patch anchors.
+  - Remove duplicate settings rows.
+  - Create a typed preference registry with defaults and migrations.
+  - Make the settings screen searchable and grouped.
+  - Verify existing partial features.
+  phase_2_visuals:
+  - Build theme studio, avatar styles, fonts, bubble controls, and icon selector.
+  - Add motion settings and reduced-motion support.
+  - Add visual previews and reset controls.
+  phase_3_productivity:
+  - Implement message search improvements, export, translation, PDF/SVG preview, and player improvements.
+  phase_4_privacy_and_extensions:
+  - Implement app lock, streamer mode, privacy dashboard, plugin permissions, and local diagnostics.
+  phase_5_quality:
+  - Add backup/restore, performance profiles, compatibility tests, accessibility checks, and release validation.
+acceptance_criteria:
+- All 55 feature IDs appear in the settings registry or are explicitly marked deferred.
+- No setting is displayed as active when it is only a placeholder.
+- Every implemented setting persists after app restart.
+- Every implemented visual option has a live preview or a clear apply instruction.
+- The app builds from a clean checkout with documented SDK/NDK/Gradle versions.
+- Login, messages, media, calls, notifications, and account switching pass smoke tests.
+- A release note lists implemented, experimental, and deferred features separately.
+- The APK is signed with a user-controlled release key; signing material is never committed.
+- A patch report confirms every patch matched its expected count exactly.
+- A fresh CI run builds the APK from a clean checkout with no manual file edits.
+- The release artifact includes a manifest and SHA-256 checksum.
+- The app launches and completes login on a physical Android device.
+- No crash, regression, or settings corruption occurs when toggling every implemented feature and restarting the
+  app.
+- Battery use and frame pacing are checked with decorative animations enabled and disabled.
+- Privacy labels accurately distinguish local-only masking from Telegram server-side privacy controls.
+release_engineering:
+  workflow_requirements:
+  - workflow_dispatch inputs for app version, ABI target, and build type with safe defaults
+  - least-privilege workflow permissions
+  - pin upstream Telegram source to an explicit reviewed commit
+  - validate required secrets without printing them
+  - validate YAML and embedded patcher syntax before source checkout/build
+  - verify patch anchors and exact match counts before applying modifications
+  - run unit tests and compile checks after each logical patch group
+  - run a clean release build and fail if no APK is produced
+  - upload APK plus build manifest and SHA-256 checksum
+  - never upload signing keys or API secrets as artifacts
+  artifact_policy:
+    debug_build: for local testing only; clearly labelled
+    release_build: signed only with user-owned signing credentials stored as protected repository secrets
+    abi: arm64 initially; add other ABIs only after testing
+    provenance: include source commit and checksum
