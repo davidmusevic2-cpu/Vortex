@@ -1,0 +1,1296 @@
+name: Build Vortex v13
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk
+
+      - name: Get official Telegram 13.4.6
+        uses: actions/checkout@v5
+        with:
+          repository: DrKLO/Telegram
+          ref: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Install Android SDK and NDK
+        run: |
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK" --licenses > /dev/null
+          "$SDK" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Turn Telegram into Vortex
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          cat > vortex.py <<'PY'
+          import math, os, re
+          from pathlib import Path
+
+          PKG = "com.davidmusevic2.vortex"
+          api_id = os.environ.get("API_ID", "").strip()
+          api_hash = os.environ.get("API_HASH", "").strip()
+          if not api_id.isdigit() or not re.fullmatch(r"[0-9a-f]{32}", api_hash):
+              raise SystemExit("Add secrets API_ID and API_HASH in repository settings")
+
+          def patch(path, pattern, new):
+              p = Path(path)
+              text, n = re.subn(pattern, lambda m: new, p.read_text(encoding="utf-8"))
+              if n == 0:
+                  raise SystemExit(f"Nothing to patch: {path}: {pattern}")
+              p.write_text(text, encoding="utf-8")
+
+          vars_java = "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          patch(vars_java, r"APP_ID = \d+;", f"APP_ID = {api_id};")
+          patch(vars_java, r'(?<![A-Z_])APP_HASH = "[0-9a-f]+";', f'APP_HASH = "{api_hash}";')
+
+          # the app name in every language
+          patch("TMessagesProj/src/main/res/values/strings.xml",
+                r'<string name="AppName">[^<]*</string>', '<string name="AppName">Vortex</string>')
+          for f in Path("TMessagesProj/src/main/res").glob("values*/strings.xml"):
+              text = f.read_text(encoding="utf-8")
+              text = re.sub(r'(<string name="AppName">)[^<]*(</string>)', r"\1Vortex\2", text)
+              text = re.sub(r'(<string name="AppNameBeta">)[^<]*(</string>)', r"\1Vortex Beta\2", text)
+              f.write_text(text, encoding="utf-8")
+
+          patch("gradle.properties", r"APP_PACKAGE=\S+", f"APP_PACKAGE={PKG}")
+          patch("TMessagesProj_App/google-services.json",
+                r'"package_name": "org\.telegram\.messenger"', f'"package_name": "{PKG}"')
+
+          # build only for modern phones (arm64): much faster
+          abis = r'abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"'
+          patch("TMessagesProj_App/build.gradle", abis, 'abiFilters "arm64-v8a"')
+          patch("TMessagesProj/build.gradle", r"defaultConfig \{\n        minSdk 23",
+                'defaultConfig {\n        ndk { abiFilters "arm64-v8a" }\n        minSdk 23')
+
+          # new icon: three-arm vortex on a violet-blue gradient
+          def arm(k):
+              pts = []
+              for i in range(41):
+                  t = i / 40
+                  r = 5 + 23 * t
+                  a = k * 2 * math.pi / 3 + t * 1.45 * math.pi
+                  pts.append(f"{54 + r * math.cos(a):.2f},{54 + r * math.sin(a):.2f}")
+              return "M" + " L".join(pts)
+
+          head = ('<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+                  'android:width="108dp" android:height="108dp" '
+                  'android:viewportWidth="108" android:viewportHeight="108">')
+          fg = head + "".join(
+              f'<path android:pathData="{arm(k)}" android:strokeColor="{c}" '
+              'android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>'
+              for k, c in enumerate(["#FFFFFF", "#8EF6FF", "#E0B3FF"])) + "</vector>"
+          bg = ('<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                '<gradient android:angle="315" android:startColor="#7B2FF7" '
+                'android:centerColor="#3A1C9E" android:endColor="#0B1030"/></shape>')
+          icon = ('<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  '<background android:drawable="@drawable/vortex_bg"/>'
+                  '<foreground android:drawable="@drawable/vortex_fg"/>'
+                  '<monochrome android:drawable="@drawable/vortex_fg"/></adaptive-icon>')
+
+          res = Path("TMessagesProj/src/main/res")
+          (res / "drawable/vortex_fg.xml").write_text(fg)
+          (res / "drawable/vortex_bg.xml").write_text(bg)
+          for name in ("ic_launcher", "ic_launcher_round"):
+              (res / f"mipmap-anydpi-v26/{name}.xml").write_text(icon)
+          ui = "TMessagesProj/src/main/java/org/telegram/ui/"
+          # first launch: dark theme
+          patch(ui + "ActionBar/Theme.java",
+                r"applyingTheme = defaultTheme;(?=\s*\} else \{\s*currentDayTheme)",
+                'applyingTheme = themesDict.get("Dark Blue");')
+          intro = ui + "IntroActivity.java"
+          patch(intro, r"titles\[0\] = ssb;", 'titles[0] = "Vortex";')
+          # evening gradient behind the start screen
+          patch(intro, r"fragmentView\.setBackgroundColor\(Theme\.getColor\(Theme\.key_windowBackgroundWhite\)\);",
+                "fragmentView.setBackground(Theme.isCurrentThemeDark()"
+                " ? new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,"
+                " new int[]{0xff0b1030, 0xff2a1458, 0xff6b2c6e})"
+                " : new android.graphics.drawable.ColorDrawable(Theme.getColor(Theme.key_windowBackgroundWhite)));")
+          # Vortex logo with animation instead of the paper plane
+          patch(intro, r"TextureView textureView = new TextureView\(context\);", """TextureView textureView = new TextureView(context);
+                  textureView.setAlpha(0f);
+                  final android.widget.ImageView vortexLogo = new android.widget.ImageView(context);
+                  android.graphics.drawable.GradientDrawable circle = new android.graphics.drawable.GradientDrawable(
+                          android.graphics.drawable.GradientDrawable.Orientation.TL_BR, new int[]{0xff7b2ff7, 0xff3a1c9e, 0xff0b1030});
+                  circle.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                  vortexLogo.setBackground(circle);
+                  vortexLogo.setImageResource(R.drawable.vortex_fg);
+                  vortexLogo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                  frameLayout2.addView(vortexLogo, LayoutHelper.createFrame(150, 150, Gravity.CENTER));
+                  vortexLogo.setScaleX(0f);
+                  vortexLogo.setScaleY(0f);
+                  vortexLogo.animate().scaleX(1f).scaleY(1f).setDuration(900)
+                          .setInterpolator(new android.view.animation.OvershootInterpolator()).start();
+                  android.animation.ObjectAnimator spin = android.animation.ObjectAnimator.ofFloat(vortexLogo, "rotation", 0f, -360f);
+                  spin.setDuration(7000);
+                  spin.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                  spin.setInterpolator(new android.view.animation.LinearInterpolator());
+                  spin.start();""")
+          PREF = 'org.telegram.messenger.MessagesController.getGlobalMainSettings().getBoolean'
+          # "Vortex" instead of the Telegram wordmark in the chat list
+          patch(ui + "DialogsActivity.java",
+                r"SpannableStringBuilder ssb = new SpannableStringBuilder\(getString\(R\.string\.AppName\)\);\s*ssb\.setSpan\(new ImageSpan\(logoDrawable\)[^;]*;",
+                'SpannableStringBuilder ssb = new SpannableStringBuilder("Vortex");')
+          settings = ui + "SettingsActivity.java"
+          patch(settings, r"items\.add\(SettingCell\.Factory\.of\(1, IconBackgroundColors\.BLUE\.top",
+                'items.add(SettingCell.Factory.of(777, 0xFF7B2FF7, 0xFF3A1C9E, R.drawable.settings_features, "Настройки Vortex"));\n'
+                '        items.add(SettingCell.Factory.of(1, IconBackgroundColors.BLUE.top')
+          patch(settings, r"case 1:\s*presentSettingFragment\(new UserInfoActivity\(\)\);",
+                'case 777:\n                presentSettingFragment(new VortexSettingsActivity());\n                break;\n'
+                '            case 1:\n                presentSettingFragment(new UserInfoActivity());')
+          # streamer mode
+          patch(settings, r'sb\.append\(PhoneFormat\.getInstance\(\)\.format\("\+" \+ user\.phone\)\);',
+                f'sb.append({PREF}("vx_hide_phone", false) ? "•••" : PhoneFormat.getInstance().format("+" + user.phone));')
+          patch(settings, r'suggestions\.contains\("VALIDATE_PHONE_NUMBER"\) &&',
+                f'suggestions.contains("VALIDATE_PHONE_NUMBER") && !{PREF}("vx_hide_phone", false) &&')
+          # square avatars
+          cell = ui + "Cells/DialogCell.java"
+          patch(cell, r"avatarImage\.setRoundRadius\(dp\(26\)\);",
+                f'avatarImage.setRoundRadius(dp({PREF}("vx_square", false) ? 12 : 26));')
+          patch(cell, r"avatarImage\.setRoundRadius\(avatarRadius\);",
+                f'avatarImage.setRoundRadius({PREF}("vx_square", false) ? dp(12) : avatarRadius);')
+          # seconds in message time
+          patch(ui + "Cells/ChatMessageCell.java",
+                r"return LocaleController\.getInstance\(\)\.getFormatterDay\(\)\.format\(\(long\) \(message\.messageOwner\.date\) \* 1000\);",
+                f'if ({PREF}("vx_seconds", false)) {{\n'
+                '            return new java.text.SimpleDateFormat("HH:mm:ss").format(new java.util.Date((long) (message.messageOwner.date) * 1000));\n'
+                '        }\n'
+                '        return LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);')
+          G = "org.telegram.messenger.MessagesController.getGlobalMainSettings()"
+          def swap(path, old, new):
+              p = Path(path)
+              current = p.read_text(encoding="utf-8")
+              if old not in current:
+                  if new in current:
+                      print(f"Already applied: {path}")
+                      return
+                  raise SystemExit(f"Expected text not found: {path}: {old[:100]!r}")
+              p.write_text(current.replace(old, new), encoding="utf-8")
+
+          swap(ui + "DialogsActivity.java", 'new SpannableStringBuilder("Vortex");',
+               f'new SpannableStringBuilder({G}.getString("vx_title", "Vortex"));')
+          cell = ui + "Cells/DialogCell.java"
+          R3 = f'dp(new int[]{{26, 18, 8}}[{G}.getInt("vx_shape", 0)])'
+          swap(cell, f'dp({G}.getBoolean("vx_square", false) ? 12 : 26)', R3)
+          swap(cell, f'{G}.getBoolean("vx_square", false) ? dp(12) : avatarRadius',
+               f'{G}.getInt("vx_shape", 0) == 0 ? avatarRadius : {R3}')
+          # message font
+          swap(ui + "ActionBar/Theme.java", "chat_msgTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);",
+               "chat_msgTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);\n"
+               f'                chat_msgTextPaint.setTypeface({"org.telegram.messenger.VortexUi"}.font());')
+          swap(ui + "LaunchActivity.java", "activeInstanceCount++;",
+               f'activeInstanceCount++;\n        if ({G}.getBoolean("vx_awake", false)) getWindow().addFlags(128);')
+          # crash log, readable in Vortex settings
+          swap("TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java",
+               "applicationLoaderInstance = this;",
+               '''applicationLoaderInstance = this;
+                  final Thread.UncaughtExceptionHandler vxOld = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                      getSharedPreferences("vortex_crash", 0).edit().putString("log", android.util.Log.getStackTraceString(e)).commit();
+                      if (vxOld != null) vxOld.uncaughtException(t, e);
+                  });''')
+
+          M = "TMessagesProj/src/main/java/org/telegram/messenger/"
+          U = "org.telegram.messenger.VortexUi"
+          Path(M + "VortexUi.java").write_text('''package org.telegram.messenger;
+
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.*;
+          import android.graphics.drawable.BitmapDrawable;
+
+          public class VortexUi {
+              private static String name;
+              public static SharedPreferences p() { return MessagesController.getGlobalMainSettings(); }
+              public static String name() {
+                  if (name == null) {
+                      String s = p().getString("vx_name", "").trim();
+                      name = s.length() == 0 ? "Vortex" : s;
+                  }
+                  return name;
+              }
+              public static String brand(String v) {
+                  if (ApplicationLoader.applicationContext == null || v == null || v.indexOf("Telegram") < 0) return v;
+                  return v.replace("Telegram", name());
+              }
+              public static BitmapDrawable logo(Context c) {
+                  Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  t.setColor(-1);
+                  t.setTextSize(AndroidUtilities.dp(22));
+                  t.setTypeface(AndroidUtilities.bold());
+                  Bitmap b = Bitmap.createBitmap((int) t.measureText(name()) + 2, AndroidUtilities.dp(28), Bitmap.Config.ARGB_8888);
+                  new Canvas(b).drawText(name(), 0, AndroidUtilities.dp(22), t);
+                  return new BitmapDrawable(c.getResources(), b);
+              }
+              public static void icon(Context c, int sel) {
+                  String[] names = {"DefaultIcon", "VortexMono", "VortexFire", "VortexOcean", "VortexGold", "VortexMint",
+                      "VortexBolt", "VortexGhost", "VortexStar", "VortexPlane", "VortexHeart", "VortexMoon",
+                      "VortexToxic", "VortexIce", "VortexBlood", "VortexWhite"};
+                  for (int i = 0; i < names.length; i++) {
+                      c.getPackageManager().setComponentEnabledSetting(
+                              new ComponentName(c.getPackageName(), "org.telegram.messenger." + names[i]),
+                              i == sel ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                              PackageManager.DONT_KILL_APP);
+                  }
+              }
+          }
+          ''', encoding="utf-8")
+          # "Telegram" -> your name in all interface texts and in the title beside stories
+          swap(M + "LocaleController.java", '''return "LOC_ERR:" + key;
+                  }
+                  return value;''', f'''return "LOC_ERR:" + key;
+                  }}
+                  return {U}.brand(value);''')
+          swap(ui + "Stories/DialogStoriesCell.java", "telegramLogoView.setImageResource(R.drawable.telegram_logo_2);",
+               f"telegramLogoView.setImageDrawable({U}.logo(getContext()));")
+          swap(ui + "DialogsActivity.java", f'{G}.getString("vx_title", "Vortex")', f"{U}.name()")
+          # avatar rounding slider
+          swap(cell, f'{G}.getInt("vx_shape", 0) == 0 ? avatarRadius : {R3}',
+               f'{G}.getInt("vx_radius", 26) == 26 ? avatarRadius : dp({G}.getInt("vx_radius", 26))')
+          swap(cell, R3, f'dp({G}.getInt("vx_radius", 26))')
+          swap(ui + "Stories/StoriesController.java", "return (dialogListStories != null && dialogListStories.size() > 0) || hasSelfStories();",
+               f'return !{G}.getBoolean("vx_hide_stories", false) && ((dialogListStories != null && dialogListStories.size() > 0) || hasSelfStories());')
+          # two more launcher icons
+          swap(ui + "LauncherIconController.java", "public static void tryFixLauncherIconIfNeeded() {",
+               f'public static void tryFixLauncherIconIfNeeded() {{\n        if ({G}.getInt("vx_icon", 0) != 0) return;')
+          aliases = ""
+          for cls, icon_name, colors, top, bottom in (
+                  ("VortexMono", "vx_mono", ["#FFFFFF", "#BBBBBB", "#777777"], "#222222", "#000000"),
+                  ("VortexFire", "vx_fire", ["#FFFFFF", "#FFD166", "#FF6B6B"], "#D7263D", "#1A0508")):
+              (res / f"drawable/{icon_name}_fg.xml").write_text(head + "".join(
+                  f'<path android:pathData="{arm(k)}" android:strokeColor="{c}" android:strokeWidth="6" android:strokeLineCap="round"/>'
+                  for k, c in enumerate(colors)) + "</vector>")
+              (res / f"drawable/{icon_name}_bg.xml").write_text(
+                  '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<gradient android:angle="270" android:startColor="{top}" android:endColor="{bottom}"/></shape>')
+              (res / f"mipmap-anydpi-v26/{icon_name}.xml").write_text(
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<background android:drawable="@drawable/{icon_name}_bg"/><foreground android:drawable="@drawable/{icon_name}_fg"/></adaptive-icon>')
+              aliases += (f'<activity-alias android:name="org.telegram.messenger.{cls}" android:enabled="false" android:exported="true" '
+                          f'android:icon="@mipmap/{icon_name}" android:roundIcon="@mipmap/{icon_name}" android:targetActivity="org.telegram.ui.LaunchActivity">'
+                          '<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity-alias>\n        ')
+          patch("TMessagesProj/src/main/AndroidManifest.xml",
+                r'<activity-alias(?=\s+android:enabled="true"\s+android:name="org\.telegram\.messenger\.DefaultIcon")',
+                aliases + "<activity-alias")
+          swap(ui + "SettingsActivity.java", 'R.drawable.settings_features, "Настройки Vortex"));',
+               'R.drawable.settings_features, "Настройки Vortex"));\n        items.add(UItem.asShadow(null));')
+
+          # three more icons
+          aliases = ""
+          extra = ""
+          for cls, icon_name, colors, top, bottom in (
+                  ("VortexOcean", "vx_ocean", ["#FFFFFF", "#8EF6FF", "#4DA8FF"], "#0A6CFF", "#02132B"),
+                  ("VortexGold", "vx_gold", ["#FFF4C2", "#FFD24A", "#C9921A"], "#2A2108", "#000000"),
+                  ("VortexMint", "vx_mint", ["#FFFFFF", "#B8FFD9", "#3DDC97"], "#0F6B4F", "#031A13")):
+              (res / f"drawable/{icon_name}_fg.xml").write_text(head + "".join(
+                  f'<path android:pathData="{arm(k)}" android:strokeColor="{c}" android:strokeWidth="6" android:strokeLineCap="round"/>'
+                  for k, c in enumerate(colors)) + "</vector>")
+              (res / f"drawable/{icon_name}_bg.xml").write_text(
+                  '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<gradient android:angle="270" android:startColor="{top}" android:endColor="{bottom}"/></shape>')
+              (res / f"mipmap-anydpi-v26/{icon_name}.xml").write_text(
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<background android:drawable="@drawable/{icon_name}_bg"/><foreground android:drawable="@drawable/{icon_name}_fg"/></adaptive-icon>')
+              aliases += (f'<activity-alias android:name="org.telegram.messenger.{cls}" android:enabled="false" android:exported="true" '
+                          f'android:icon="@mipmap/{icon_name}" android:roundIcon="@mipmap/{icon_name}" android:targetActivity="org.telegram.ui.LaunchActivity">'
+                          '<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity-alias>\n        ')
+          patch("TMessagesProj/src/main/AndroidManifest.xml",
+                r'<activity-alias(?=\s+android:enabled="true"\s+android:name="org\.telegram\.messenger\.DefaultIcon")',
+                aliases + "<activity-alias")
+          # snow and hidden floating button
+          swap(ui + "ActionBar/Theme.java", "return canStartHolidayAnimation;",
+               f'return canStartHolidayAnimation || {G}.getBoolean("vx_snow", false);')
+          swap(ui + "DialogsActivity.java", "|| floatingButtonHidden);",
+               f'|| floatingButtonHidden || {G}.getBoolean("vx_hide_fab", false));')
+          # ===== Vortex v9: colors, ghost mode, icons, one settings screen =====
+          def inject(path, pattern, make):
+              p = Path(path)
+              text, n = re.subn(pattern, make, p.read_text(encoding="utf-8"))
+              if n != 1:
+                  raise SystemExit(f"Expected 1 match, got {n}: {path}: {pattern}")
+              p.write_text(text, encoding="utf-8")
+
+          # custom colors everywhere in the app
+          inject(ui + "ActionBar/Theme.java",
+                 r"public static int getColor\(int (\w+), boolean\[\] \w+, boolean \w+\) \{",
+                 lambda m: m.group(0) + f"\n        int vx = {U}.color({m.group(1)});\n        if (vx != 0) return vx;")
+
+          # ghost mode: filter outgoing requests
+          inject("TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java",
+                 r"private void sendRequestInternal\(TLObject (\w+),[^{]*\{",
+                 lambda m: m.group(0) + f"\n        if (org.telegram.messenger.VortexGhost.block({m.group(1)})) return;")
+          rules = Path("TMessagesProj/proguard-rules.pro")
+          if rules.exists():
+              rules.write_text(rules.read_text() + "\n-keepclassmembers class org.telegram.ui.ActionBar.Theme { static int key_*; }\n-keep class org.telegram.tgnet.** { *; }\n")
+
+          Path(M + "VortexGhost.java").write_text('''package org.telegram.messenger;
+
+          public class VortexGhost {
+              public static boolean block(Object o) {
+                  if (o == null || ApplicationLoader.applicationContext == null) return false;
+                  String n = o.getClass().getSimpleName();
+                  if (on("vx_g_typing") && (n.endsWith("setTyping") || n.endsWith("setEncryptedTyping"))) return true;
+                  if (on("vx_g_read") && (n.endsWith("readHistory") || n.endsWith("readEncryptedHistory")
+                          || n.endsWith("readDiscussion"))) return true;
+                  if (on("vx_g_stories") && (n.endsWith("readStories") || n.endsWith("incrementStoryViews"))) return true;
+                  String a = "";
+                  if (n.endsWith("setTyping")) try { a = o.getClass().getField("action").get(o).getClass().getSimpleName(); } catch (Exception ignore) {}
+                  if (on("vx_g_voice") && a.contains("RecordAudio")) return true;
+                  if (on("vx_g_round") && a.contains("RecordRound")) return true;
+                  if (on("vx_g_upload") && a.contains("Upload")) return true;
+                  if (on("vx_g_sticker") && a.contains("ChooseSticker")) return true;
+                  if (on("vx_g_game") && a.contains("GamePlay")) return true;
+                  if (on("vx_g_emoji") && a.contains("EmojiInteraction")) return true;
+                  if (on("vx_g_listen") && n.endsWith("readMessageContents")) return true;
+                  if (on("vx_g_draft") && n.endsWith("saveDraft")) return true;
+                  if (n.endsWith("sendMessage") && on("vx_nopreview")) set(o, "no_webpage");
+                  if ((n.endsWith("sendMessage") || n.endsWith("sendMedia")) && on("vx_noforward")) set(o, "noforwards");
+                  if (n.endsWith("forwardMessages") && on("vx_noauthor")) set(o, "drop_author");
+                  if (n.endsWith("forwardMessages") && on("vx_nocaption")) { set(o, "drop_author"); set(o, "drop_media_captions"); }
+                  if (on("vx_silent") && (n.endsWith("sendMessage") || n.endsWith("sendMedia") || n.endsWith("sendMultiMedia") || n.endsWith("forwardMessages"))) {
+                      try { o.getClass().getField("silent").setBoolean(o, true); } catch (Exception ignore) {}
+                  }
+                  if (on("vx_g_online") && n.endsWith("updateStatus")) {
+                      try { o.getClass().getField("offline").setBoolean(o, true); } catch (Exception ignore) {}
+                  }
+                  return false;
+              }
+              private static void set(Object o, String field) {
+                  try { o.getClass().getField(field).setBoolean(o, true); } catch (Exception ignore) {}
+              }
+              private static boolean on(String k) {
+                  return VortexUi.p().getBoolean(k, false) || (k.startsWith("vx_g_") && VortexUi.p().getBoolean("vx_g_all", false));
+              }
+          }
+          ''', encoding="utf-8")
+
+          swap(M + "VortexUi.java", "public static String name() {", '''private static android.util.SparseIntArray colors;
+              public static final String[] SLOTS = {"accent", "header", "bg", "gray", "out", "in", "outText", "inText", "names", "preview"};
+              public static int color(int key) {
+                  if (ApplicationLoader.applicationContext == null) return 0;
+                  android.util.SparseIntArray c = colors;
+                  return c != null ? c.get(key, 0) : load().get(key, 0);
+              }
+              public static synchronized android.util.SparseIntArray load() {
+                  android.util.SparseIntArray m = new android.util.SparseIntArray();
+                  int[][] keys = {
+                      {org.telegram.ui.ActionBar.Theme.key_chats_actionBackground, org.telegram.ui.ActionBar.Theme.key_chats_unreadCounter,
+                       org.telegram.ui.ActionBar.Theme.key_chat_messagePanelSend, org.telegram.ui.ActionBar.Theme.key_windowBackgroundWhiteBlueText,
+                       org.telegram.ui.ActionBar.Theme.key_windowBackgroundWhiteBlueHeader, org.telegram.ui.ActionBar.Theme.key_switchTrackChecked,
+                       org.telegram.ui.ActionBar.Theme.key_featuredStickers_addButton, org.telegram.ui.ActionBar.Theme.key_radioBackgroundChecked},
+                      {org.telegram.ui.ActionBar.Theme.key_actionBarDefault},
+                      {org.telegram.ui.ActionBar.Theme.key_windowBackgroundWhite},
+                      {org.telegram.ui.ActionBar.Theme.key_windowBackgroundGray},
+                      {org.telegram.ui.ActionBar.Theme.key_chat_outBubble},
+                      {org.telegram.ui.ActionBar.Theme.key_chat_inBubble},
+                      {org.telegram.ui.ActionBar.Theme.key_chat_messageTextOut},
+                      {org.telegram.ui.ActionBar.Theme.key_chat_messageTextIn},
+                      {org.telegram.ui.ActionBar.Theme.key_chats_name},
+                      {org.telegram.ui.ActionBar.Theme.key_chats_message}};
+                  for (int i = 0; i < SLOTS.length; i++) {
+                      int v = p().getInt("vx_c_" + SLOTS[i], 0);
+                      if (v != 0) for (int k : keys[i]) m.put(k, v);
+                  }
+                  for (java.util.Map.Entry<String, ?> e : p().getAll().entrySet())
+                      if (e.getKey().startsWith("vx_k_") && e.getValue() instanceof Integer && (Integer) e.getValue() != 0)
+                          try { m.put(org.telegram.ui.ActionBar.Theme.class.getField("key_" + e.getKey().substring(5)).getInt(null), (Integer) e.getValue()); }
+                          catch (Exception ignore) {}
+                  colors = m;
+                  return m;
+              }
+              public static String name() {''')
+
+          # more launcher icons, each with its own shape
+          shapes = {
+              # Three curved vortex blades; each icon keeps the same Vortex identity.
+              "bolt": "M54,12 C78,18 91,38 84,57 C80,69 69,78 55,83 C70,66 71,48 54,12 Z M20,45 C31,25 51,20 66,29 C76,35 81,47 80,59 C68,46 49,42 20,45 Z M30,83 C17,65 20,45 34,35 C45,27 59,27 70,33 C52,36 39,51 30,83 Z",
+              "ghost": "M54,10 C75,17 88,36 82,55 C78,68 67,77 53,84 C67,65 68,47 54,10 Z M18,48 C28,27 49,19 65,29 C76,36 81,48 78,61 C66,47 47,43 18,48 Z M31,86 C16,68 20,47 35,36 C47,27 61,29 72,36 C53,38 39,54 31,86 Z",
+              "star": "M54,14 C77,20 89,39 82,57 C77,70 66,78 53,83 C68,65 69,47 54,14 Z M22,44 C33,25 52,21 67,30 C77,37 82,49 79,61 C66,47 49,42 22,44 Z M29,82 C17,64 21,45 36,35 C47,28 61,28 71,35 C53,38 39,52 29,82 Z",
+              "plane": "M55,11 C79,19 91,39 83,59 C78,71 67,79 52,85 C69,65 69,45 55,11 Z M17,47 C29,25 50,20 67,31 C78,38 82,51 78,64 C66,48 47,43 17,47 Z M32,87 C16,68 20,46 36,35 C48,27 63,29 73,37 C53,39 39,55 32,87 Z",
+              "heart": "M54,13 C76,19 89,38 83,56 C79,69 68,78 54,84 C68,65 69,47 54,13 Z M19,46 C30,26 50,20 66,30 C77,37 81,49 79,62 C66,47 48,43 19,46 Z M30,84 C17,66 20,46 35,35 C47,28 61,28 72,35 C53,38 39,53 30,84 Z",
+              "moon": "M54,12 C78,18 90,38 83,58 C78,70 67,79 53,84 C69,65 69,46 54,12 Z M20,46 C31,25 51,20 67,30 C78,37 82,50 79,62 C66,47 48,43 20,46 Z M31,85 C17,67 20,46 36,35 C47,28 62,29 72,36 C53,38 39,54 31,85 Z"}
+          more = [("Bolt", "bolt", "#C6FF00", "#202020", "#000000"), ("Ghost", "ghost", "#FFFFFF", "#9B6BFF", "#4B2A99"),
+                  ("Star", "star", "#FFD24A", "#3A1C9E", "#0B1030"), ("Plane", "plane", "#FFFFFF", "#F0353B", "#B5121B"),
+                  ("Heart", "heart", "#FF4FD8", "#2A0A24", "#000000"), ("Moon", "moon", "#E8E8E8", "#2B2B2B", "#050505"),
+                  ("Toxic", "ghost", "#39FF14", "#101810", "#000000"), ("Ice", "bolt", "#FFFFFF", "#8EF6FF", "#1668A8"),
+                  ("Blood", "moon", "#FF2D2D", "#1C0000", "#000000"), ("White", "plane", "#111111", "#FFFFFF", "#CFCFCF")]
+          aliases = ""
+          for title, shape, color, top, bottom in more:
+              n = "vx_" + title.lower()
+              (res / f"drawable/{n}_fg.xml").write_text(head + f'<path android:fillColor="{color}" android:pathData="{shapes[shape]}"/></vector>')
+              (res / f"drawable/{n}_bg.xml").write_text(
+                  '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<gradient android:angle="270" android:startColor="{top}" android:endColor="{bottom}"/></shape>')
+              (res / f"mipmap-anydpi-v26/{n}.xml").write_text(
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<background android:drawable="@drawable/{n}_bg"/><foreground android:drawable="@drawable/{n}_fg"/></adaptive-icon>')
+              aliases += (f'<activity-alias android:name="org.telegram.messenger.Vortex{title}" android:enabled="false" android:exported="true" '
+                          f'android:icon="@mipmap/{n}" android:roundIcon="@mipmap/{n}" android:targetActivity="org.telegram.ui.LaunchActivity">'
+                          '<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity-alias>\n        ')
+          patch("TMessagesProj/src/main/AndroidManifest.xml",
+                r'<activity-alias(?=\s+android:enabled="true"\s+android:name="org\.telegram\.messenger\.DefaultIcon")',
+                aliases + "<activity-alias")
+
+          Path(ui + "VortexSettingsActivity.java").write_text('''package org.telegram.ui;
+
+          import android.app.AlertDialog;
+          import android.content.*;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.text.Editable;
+          import android.text.TextWatcher;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.*;
+          import java.util.*;
+          import org.telegram.messenger.*;
+          import org.telegram.ui.ActionBar.ActionBar;
+          import org.telegram.ui.ActionBar.BaseFragment;
+
+          public class VortexSettingsActivity extends BaseFragment {
+              private Context ctx;
+              private LinearLayout page, card;
+              private final int cat;
+              private final ArrayList<Integer> cats = new ArrayList<>();
+              private LinearLayout menu;
+              public VortexSettingsActivity() { this(0); }
+              public VortexSettingsActivity(int cat) { this.cat = cat; }
+              private final ArrayList<LinearLayout> blocks = new ArrayList<>();
+              private final ArrayList<String> index = new ArrayList<>();
+              private final int[] palette = {0, 0xff000000, 0xff1a1a1a, 0xff808080, 0xffffffff, 0xffff0000, 0xffe8303a,
+                      0xffdb2777, 0xffc026d3, 0xff9333ea, 0xff7b2ff7, 0xff4f46e5, 0xff2563eb, 0xff06b6d4,
+                      0xff10b981, 0xff39ff14, 0xfff59e0b, 0xfff97316, 0xff2a1458, 0xff0b1030};
+
+              @Override
+              public View createView(Context context) {
+                  ctx = context;
+                  blocks.clear();
+                  cats.clear();
+                  index.clear();
+                  actionBar.setBackButtonImage(R.drawable.ic_ab_back);
+                  actionBar.setTitle(cat == 0 ? "" : TITLES[cat - 1]);
+                  actionBar.setBackgroundColor(0xff000000);
+                  actionBar.setTitleColor(0xffffffff);
+                  actionBar.setItemsColor(0xffffffff, false);
+                  actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
+                      @Override
+                      public void onItemClick(int id) {
+                          if (id == -1) finishFragment();
+                      }
+                  });
+                  page = new LinearLayout(context);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(dp(12), dp(12), dp(12), dp(120));
+
+                  EditText search = input("Поиск настроек", "");
+                  search.setBackground(round(0xff1a1a1a, 22));
+                  search.setPadding(dp(18), dp(14), dp(18), dp(14));
+                  watch(search, this::filter);
+                  page.addView(search);
+                  search.setVisibility(cat == 0 ? View.VISIBLE : View.GONE);
+                  if (cat == 0) {
+                      home();
+                      page.removeView(search);
+                      page.addView(search, 1);
+                  }
+
+                  section(1, "Режим призрака");
+                  toggle("vx_g_read", "Не отправлять прочтение");
+                  toggle("vx_g_typing", "Не показывать набор текста");
+                  toggle("vx_g_online", "Не показывать «в сети»");
+                  toggle("vx_g_stories", "Смотреть истории незаметно");
+                  toggle("vx_silent", "Отправлять без звука");
+                  note("При отправке сообщения сервер всё равно может показать вас в сети.");
+
+                  section(2, "Готовые темы");
+                  preset("Monster", 0xffbdbdbd, 0xff000000, 0xff000000, 0xff000000, 0xff2a2a2a, 0xff1a1a1a);
+                  preset("Ayu Violet", 0xff9b6bff, 0xff121018, 0xff1b1826, 0xff0e0c14, 0xff4b2a99, 0xff221e30);
+                  preset("Vortex Neon", 0xff8ef6ff, 0xff0b1030, 0xff11163a, 0xff070a20, 0xff5a22c0, 0xff1a2050);
+                  preset("Cherry", 0xffff4f6d, 0xff14060a, 0xff1e0a10, 0xff0c0306, 0xff8a1230, 0xff2a1218);
+                  preset("Matrix", 0xff39ff14, 0xff000000, 0xff050a05, 0xff000000, 0xff0f3d14, 0xff101a10);
+                  preset("Sunset", 0xffff8a3d, 0xff1c0b14, 0xff24101a, 0xff14070e, 0xff9a3412, 0xff2e1622);
+                  preset("Ocean", 0xff22d3ee, 0xff03131c, 0xff071c28, 0xff020c12, 0xff0e5a7a, 0xff0d2633);
+                  preset("Sakura", 0xffff7eb6, 0xff1d0f17, 0xff26141f, 0xff150a11, 0xff8c2f5c, 0xff32202a);
+                  preset("Gold", 0xffffd24a, 0xff121005, 0xff1a170a, 0xff0c0a03, 0xff6b5310, 0xff25210f);
+                  preset("Графит", 0xff8ab4f8, 0xff1f2023, 0xff26272b, 0xff18191c, 0xff3b4a6b, 0xff303136);
+                  preset("Стандарт", 0, 0, 0, 0, 0, 0);
+                  note("Готовые темы рассчитаны на тёмную тему Telegram.");
+
+                  section(2, "Свои цвета");
+                  String[] titles = {"Акцент", "Шапка", "Фон", "Фон между блоками", "Мои пузыри", "Чужие пузыри",
+                          "Мой текст", "Чужой текст", "Имена в списке чатов", "Превью сообщений"};
+                  for (int i = 0; i < titles.length; i++) colorRow(VortexUi.SLOTS[i], titles[i]);
+                  note("Кружок ✕ — вернуть стандарт. Нажмите на название, чтобы ввести HEX.");
+
+                  section(3, "Иконка приложения");
+                  icons();
+
+                  section(4, "Внешний вид");
+                  EditText name = input("Название вместо Telegram", VortexUi.name());
+                  watch(name, s -> VortexUi.p().edit().putString("vx_name", s).apply());
+                  add(name, "название заголовок");
+                  slider("vx_radius", "Закругление аватарок", 26, 28);
+                  choice("vx_font", "Шрифт сообщений", "обычный", "serif", "моно", "casual", "курсив", "свой из файла");
+                  link("Загрузить шрифт (.ttf / .otf)", () -> pick(71));
+                  note("Свой шрифт меняет текст сообщений. Скачайте файл и выберите его здесь.");
+                  link("Темы, размер текста, пузыри, обои  ›", () -> presentFragment(new ThemeActivity(ThemeActivity.THEME_TYPE_BASIC)));
+
+                  section(6, "Чаты");
+                  toggle("vx_hide_stories", "Скрыть истории");
+                  toggle("vx_hide_fab", "Скрыть плавающую кнопку");
+                  toggle("vx_seconds", "Секунды во времени");
+                  toggle("vx_snow", "Снег в шапке");
+                  toggle("useSystemEmoji", "Смайлики телефона");
+                  toggle("vx_awake", "Не гасить экран");
+
+                  section(6, "Приватность");
+                  toggle("vx_hide_phone", "Скрыть мой номер в настройках");
+                  link("Конфиденциальность Telegram  ›", () -> presentFragment(new PrivacySettingsActivity()));
+                  link("Язык и переводчик  ›", () -> presentFragment(new LanguageSelectActivity()));
+
+
+                  section(4, "Свои тексты");
+                  String[][] texts = {{"EditedMessage", "Пометка «изменено»"}, {"Online", "Слово «в сети»"}, {"TypeMessage", "Подсказка в поле ввода"},
+                          {"Typing", "Слово «печатает»"}, {"SavedMessages", "Название «Избранное»"}, {"ArchivedChats", "Название архива"}, {"Reply", "Ответить"}, {"Forward", "Переслать"}, {"Copy", "Копировать"}, {"Delete", "Удалить"}, {"Edit", "Изменить"}, {"Settings", "Настройки"}, {"Search", "Поиск"}, {"NewMessageTitle", "Новое сообщение"}, {"Contacts", "Контакты"}, {"Calls", "Звонки"}, {"Send", "Отправить"}, {"PinnedMessage", "Закреплённое"}, {"FilterAllChats", "Все чаты"}, {"Draft", "Черновик"}, {"AttachPhoto", "Фото"}, {"AttachVideo", "Видео"}, {"AttachSticker", "Стикер"}, {"AttachAudio", "Голосовое"}, {"AttachDocument", "Файл"}, {"AttachRound", "Кружок"}, {"AttachGif", "GIF"}, {"Lately", "Был недавно"}, {"WithinAWeek", "Был на этой неделе"}, {"WithinAMonth", "Был в этом месяце"}, {"ALongTimeAgo", "Был давно"}, {"ReportChat", "Пожаловаться"}, {"BlockContact", "Заблокировать"}, {"AddContact", "Добавить контакт"}, {"Cancel", "Отмена"}, {"ChannelJoin", "Подписаться"}};
+                  for (String[] x : texts) {
+                      EditText e = input(x[1], VortexUi.p().getString("vx_t_" + x[0], ""));
+                      watch(e, v -> VortexUi.p().edit().putString("vx_t_" + x[0], v).apply());
+                      add(e, x[1]);
+                  }
+                  note("Пустое поле означает стандартный текст. Применяется после перезапуска.");
+
+                  section(3, "Свой значок на рабочий стол");
+                  link("Выбрать картинку", () -> pick(72));
+                  note("Создаёт ярлык с вашей картинкой и названием мода (Android 8 и новее). Основная иконка остаётся в списке приложений.");
+
+                  section(5, "Анимации во всём приложении");
+                  choice("vx_fx", "Частицы поверх экрана", "выкл", "снег", "сердца", "звёзды", "матрица", "пузыри", "молнии");
+                  slider("vx_fx_count", "Количество частиц", 25, 80);
+                  slider("vx_fx_speed", "Скорость частиц", 5, 15);
+                  toggle("vx_intro", "Плавный запуск приложения");
+                  toggle("vx_noanim", "Без анимаций в настройках Vortex");
+                  note("Частицы расходуют батарею. Перезапустите после изменения.");
+
+                  section(7, "Паки (плагины оформления)");
+                  link("Установить пак из файла", () -> pick(73));
+                  note("Пак — это JSON с цветами, текстами и переключателями. Код из паков не выполняется. Поделиться своим: «Экспорт настроек».");
+
+                  section(1, "Призрак: всё сразу и по отдельности");
+                  toggle("vx_g_all", "Полный призрак");
+                  toggle("vx_g_voice", "Скрыть запись голосового");
+                  toggle("vx_g_round", "Скрыть запись кружка");
+                  toggle("vx_g_upload", "Скрыть отправку файлов");
+                  toggle("vx_g_sticker", "Скрыть выбор стикера");
+                  toggle("vx_g_game", "Скрыть статус игры");
+                  toggle("vx_g_emoji", "Скрыть нажатия на эмодзи");
+                  toggle("vx_g_listen", "Не отмечать прослушанное");
+                  toggle("vx_g_draft", "Не синхронизировать черновики");
+
+                  section(2, "Шпион — архив сообщений");
+                  toggle("vx_spy_deleted", "Сохранять удалённые сообщения");
+                  toggle("vx_spy_edits", "Сохранять историю изменений");
+                  toggle("vx_spy_media", "Сохранять доступные вложения");
+                  toggle("vx_spy_translucent", "Полупрозрачный вид удалённого сообщения");
+                  toggle("vx_spy_trash", "Показывать маленькую иконку корзины");
+                  slider("vx_spy_alpha", "Прозрачность сохранённого сообщения", 35, 85);
+                  note("Макет оформления: удалённое сообщение задумано полупрозрачным, с небольшой иконкой корзины и подписью «Удалено». Для реального сохранения до удаления нужна отдельная интеграция с обработчиком сообщений; эти переключатели пока сохраняют настройки оформления и не перехватывают удаления.");
+
+                  section(6, "Отправка и пересылка");
+                  toggle("vx_nopreview", "Ссылки без предпросмотра");
+                  toggle("vx_noforward", "Запрещать пересылку моих сообщений");
+                  toggle("vx_noauthor", "Пересылать без автора");
+                  toggle("vx_nocaption", "Пересылать без подписей");
+                  section(8, "Экран");
+                  toggle("vx_secure", "Запретить скриншоты у меня");
+                  toggle("vx_nostatus", "Скрыть строку состояния");
+                  toggle("vx_nonav", "Скрыть кнопки навигации");
+                  toggle("vx_portrait", "Только вертикально");
+                  toggle("vx_bright", "Максимальная яркость");
+                  toggle("vx_hz", "Высокая частота экрана");
+                  toggle("vx_gray", "Чёрно-белый режим");
+                  toggle("vx_invert", "Инверсия цветов");
+                  slider("vx_dim", "Затемнение", 0, 70);
+                  slider("vx_warm", "Тёплый фильтр", 0, 60);
+                  section(8, "Виджеты поверх приложения");
+                  toggle("vx_clock", "Часы с секундами");
+                  toggle("vx_batt", "Заряд батареи");
+                  toggle("vx_fps", "Счётчик FPS");
+                  toggle("vx_ram", "Память приложения");
+                  EditText mark = input("Своя подпись на экране", VortexUi.p().getString("vx_water", ""));
+                  watch(mark, v -> VortexUi.p().edit().putString("vx_water", v).apply());
+                  add(mark, "подпись водяной знак");
+                  note("Всё на этой странице применяется после перезапуска.");
+                  section(5, "Настройка частиц");
+                  EditText sym = input("Свой символ или эмодзи", VortexUi.p().getString("vx_fx_mark", ""));
+                  watch(sym, v -> VortexUi.p().edit().putString("vx_fx_mark", v).apply());
+                  add(sym, "символ");
+                  choice("vx_fx_color", "Цвет частиц", "как у эффекта", "белый", "розовый", "голубой", "зелёный", "золотой");
+                  slider("vx_fx_size", "Размер", 12, 30);
+                  slider("vx_fx_alpha", "Прозрачность", 30, 90);
+                  section(9, "Цвет каждого элемента");
+                  for (String[] x : COLORS) detail(x[0], x[1]);
+                  link("Сбросить цвета элементов", () -> {
+                      SharedPreferences.Editor ed = VortexUi.p().edit();
+                      for (String k : VortexUi.p().getAll().keySet()) if (k.startsWith("vx_k_")) ed.remove(k);
+                      ed.commit();
+                      restart();
+                  });
+                  note("Применяется после перезапуска.");
+                  section(7, "Сервис");
+                  link("Экспорт настроек Vortex", this::export);
+                  link("Импорт из буфера обмена", this::restore);
+                  link("Сбросить всё", () -> new AlertDialog.Builder(ctx).setMessage("Сбросить настройки Vortex?")
+                          .setPositiveButton("Сбросить", (d, w) -> {
+                              SharedPreferences.Editor e = VortexUi.p().edit();
+                              for (String k : VortexUi.p().getAll().keySet()) if (k.startsWith("vx_")) e.remove(k);
+                              e.commit();
+                              VortexUi.icon(ctx, 0);
+                              restart();
+                          }).setNegativeButton("Отмена", null).show());
+                  link("Скопировать отчёт о вылете", () -> {
+                      String s = ctx.getSharedPreferences("vortex_crash", 0).getString("log", "");
+                      if (s.length() > 0) AndroidUtilities.addToClipboard(s);
+                      toast(s.length() > 0 ? "Скопировано" : "Вылетов не записано");
+                  });
+                  link("⟳ Перезапустить и применить", this::restart);
+
+                  ScrollView scroll = new ScrollView(context);
+                  scroll.setBackgroundColor(0xff000000);
+                  scroll.addView(page);
+                  if (cat != 0) for (int i = 0; i < blocks.size(); i++) blocks.get(i).setVisibility(cats.get(i) == cat ? View.VISIBLE : View.GONE);
+                  else filter("");
+                  if (!VortexUi.p().getBoolean("vx_noanim", false)) {
+                      int order = 0;
+                      for (int i = 0; i < page.getChildCount(); i++) {
+                          View c = page.getChildAt(i);
+                          if (c.getVisibility() != View.VISIBLE) continue;
+                          c.setAlpha(0f);
+                          c.setTranslationY(dp(40));
+                          c.animate().alpha(1f).translationY(0).setStartDelay(60L * order++).setDuration(380)
+                                  .setInterpolator(new android.view.animation.OvershootInterpolator(1.1f)).start();
+                      }
+                  }
+                  fragmentView = scroll;
+                  return fragmentView;
+              }
+
+
+              private static final String[] TITLES = {"Режим призрака", "Кастомизация", "Иконки", "Шрифты и тексты", "Анимации", "Чаты и приватность", "Паки и сервис", "Экран и виджеты", "Все цвета"};
+
+              private void home() {
+                  menu = new LinearLayout(ctx);
+                  menu.setOrientation(LinearLayout.VERTICAL);
+                  ImageView logo = new ImageView(ctx);
+                  logo.setImageResource(R.mipmap.ic_launcher);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(100), dp(100));
+                  lp.gravity = Gravity.CENTER_HORIZONTAL;
+                  lp.topMargin = dp(16);
+                  menu.addView(logo, lp);
+                  logo.setBackground(round(0xff1a1a1a, 26));
+                  logo.setClipToOutline(true);
+                  android.animation.ObjectAnimator pulse = android.animation.ObjectAnimator.ofPropertyValuesHolder(logo,
+                          android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.07f),
+                          android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.07f));
+                  pulse.setDuration(1400);
+                  pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                  pulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+                  if (!VortexUi.p().getBoolean("vx_noanim", false)) pulse.start();
+                  GradientDrawable glow = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xff2a1458, 0xff000000});
+                  glow.setCornerRadius(dp(26));
+                  menu.setBackground(glow);
+                  logo.setOnClickListener(v -> logo.animate().rotationBy(360).setDuration(700).start());
+                  TextView name = label(VortexUi.name(), 26);
+                  name.setGravity(Gravity.CENTER);
+                  menu.addView(name);
+                  TextView version = label("v13", 15);
+                  version.setGravity(Gravity.CENTER);
+                  menu.addView(version);
+                  TextView heading = label("Категории", 15);
+                  menu.addView(heading);
+                  LinearLayout list = new LinearLayout(ctx);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  list.setPadding(dp(8), dp(4), dp(8), dp(4));
+                  list.setBackground(round(0xff1a1a1a, 26));
+                  int[] marks = {R.drawable.vx_i1, R.drawable.vx_i2, R.drawable.vx_i3, R.drawable.vx_i4, R.drawable.vx_i5, R.drawable.vx_i6, R.drawable.vx_i7, R.drawable.vx_i8, R.drawable.vx_i2};
+                  int[] tints = {0xff9b6bff, 0xffe8303a, 0xff2196f3, 0xfff59e0b, 0xffdb2777, 0xff22b35e, 0xff06b6d4, 0xff6366f1, 0xfff97316};
+                  for (int i = 0; i < TITLES.length; i++) {
+                      final int n = i + 1;
+                      TextView t = label(TITLES[i], 17);
+                  android.graphics.drawable.Drawable glyph = ctx.getResources().getDrawable(marks[i]).mutate();
+                      glyph.setTint(0xffffffff);
+                      android.graphics.drawable.LayerDrawable badge = new android.graphics.drawable.LayerDrawable(
+                              new android.graphics.drawable.Drawable[]{round(tints[i], 10), glyph});
+                      badge.setLayerInset(1, dp(6), dp(6), dp(6), dp(6));
+                      badge.setBounds(0, 0, dp(36), dp(36));
+                      t.setCompoundDrawables(badge, null, null, null);
+                  t.setCompoundDrawablePadding(dp(24));
+                      t.setPadding(dp(12), dp(11), dp(12), dp(11));
+                      t.setGravity(Gravity.CENTER_VERTICAL);
+                      t.setOnTouchListener((v, e) -> {
+                          boolean down = e.getAction() == android.view.MotionEvent.ACTION_DOWN;
+                          v.animate().scaleX(down ? 0.95f : 1f).scaleY(down ? 0.95f : 1f).setDuration(120).start();
+                          return false;
+                      });
+                      t.setOnClickListener(v -> presentFragment(new VortexSettingsActivity(n)));
+                      list.addView(t);
+                  }
+                  lines(list);
+                  menu.addView(list);
+                  page.addView(menu);
+              }
+
+              private void pick(int code) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType(code == 72 ? "image/*" : "*/*");
+                  startActivityForResult(i, code);
+              }
+
+              @Override
+              public void onActivityResultFragment(int code, int result, Intent data) {
+                  if (code < 71 || code > 73 || data == null || data.getData() == null) return;
+                  try (java.io.InputStream in = ctx.getContentResolver().openInputStream(data.getData())) {
+                      if (code == 72) {
+                          android.graphics.Bitmap b = android.graphics.BitmapFactory.decodeStream(in);
+                          int side = Math.min(b.getWidth(), b.getHeight());
+                          b = android.graphics.Bitmap.createBitmap(b, (b.getWidth() - side) / 2, (b.getHeight() - side) / 2, side, side);
+                          b = android.graphics.Bitmap.createScaledBitmap(b, 432, 432, true);
+                          if (android.os.Build.VERSION.SDK_INT < 26) { toast("Нужен Android 8"); return; }
+                          android.content.pm.ShortcutInfo info = new android.content.pm.ShortcutInfo.Builder(ctx, "vx" + System.currentTimeMillis())
+                                  .setShortLabel(VortexUi.name())
+                                  .setIcon(android.graphics.drawable.Icon.createWithAdaptiveBitmap(b))
+                                  .setIntent(new Intent(ctx, LaunchActivity.class).setAction(Intent.ACTION_MAIN)).build();
+                          ctx.getSystemService(android.content.pm.ShortcutManager.class).requestPinShortcut(info, null);
+                          return;
+                      }
+                      java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      for (int n; (n = in.read(buf)) > 0; ) {
+                          bytes.write(buf, 0, n);
+                          if (bytes.size() > 20000000) throw new Exception("big");
+                      }
+                      if (code == 71) {
+                          java.io.File f = new java.io.File(ctx.getFilesDir(), "vx_font");
+                          try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) { out.write(bytes.toByteArray()); }
+                          android.graphics.Typeface.createFromFile(f);
+                          VortexUi.p().edit().putInt("vx_font", 5).apply();
+                          toast("Шрифт установлен. Перезапустите");
+                      } else {
+                          apply(new org.json.JSONObject(bytes.toString("UTF-8")));
+                      }
+                  } catch (Exception x) { toast("Не удалось прочитать файл"); }
+              }
+
+              private void apply(org.json.JSONObject o) throws Exception {
+                  SharedPreferences.Editor ed = VortexUi.p().edit();
+                  for (Iterator<String> it = o.keys(); it.hasNext(); ) {
+                      String k = it.next();
+                      Object v = o.get(k);
+                      if (!k.startsWith("vx_")) continue;
+                      if (v instanceof Boolean) ed.putBoolean(k, (Boolean) v);
+                      else if (v instanceof Integer) ed.putInt(k, (Integer) v);
+                      else ed.putString(k, v.toString());
+                  }
+                  ed.commit();
+                  VortexUi.icon(ctx, VortexUi.p().getInt("vx_icon", 0));
+                  restart();
+              }
+
+              private static final String[][] COLORS = {{"dialogBackground", "Фон окон"}, {"dialogTextBlack", "Текст окон"}, {"windowBackgroundWhiteBlackText", "Основной текст"}, {"windowBackgroundWhiteGrayText", "Серый текст"}, {"windowBackgroundWhiteGrayText2", "Подписи"}, {"windowBackgroundWhiteValueText", "Значения настроек"}, {"windowBackgroundWhiteLinkText", "Ссылки в настройках"}, {"windowBackgroundWhiteGrayIcon", "Значки настроек"}, {"switchTrack", "Выключенный переключатель"}, {"divider", "Разделители"}, {"listSelector", "Нажатие в списке"}, {"actionBarDefaultIcon", "Значки шапки"}, {"actionBarDefaultTitle", "Заголовок шапки"}, {"actionBarDefaultSubtitle", "Подзаголовок шапки"}, {"actionBarDefaultSubmenuBackground", "Фон меню"}, {"actionBarDefaultSubmenuItem", "Текст меню"}, {"actionBarDefaultSubmenuItemIcon", "Значки меню"}, {"chats_nameMessage", "Автор в списке"}, {"chats_date", "Дата в списке"}, {"chats_sentCheck", "Галочки в списке"}, {"chats_draft", "Черновик"}, {"chats_muteIcon", "Значок без звука"}, {"chats_unreadCounterMuted", "Тихий счётчик"}, {"chats_onlineCircle", "Точка онлайн"}, {"chats_actionIcon", "Значок кнопки"}, {"chats_pinnedOverlay", "Закреплённые чаты"}, {"chats_verifiedBackground", "Значок проверки"}, {"chats_menuBackground", "Боковое меню"}, {"chat_outBubbleSelected", "Мой выбранный пузырь"}, {"chat_inBubbleSelected", "Чужой выбранный пузырь"}, {"chat_outTimeText", "Время моих"}, {"chat_inTimeText", "Время чужих"}, {"chat_outSentCheck", "Мои галочки"}, {"chat_messageLinkIn", "Чужие ссылки"}, {"chat_messageLinkOut", "Мои ссылки"}, {"chat_inReplyLine", "Линия ответа чужая"}, {"chat_outReplyLine", "Линия ответа моя"}, {"chat_inReplyNameText", "Имя в чужом ответе"}, {"chat_outReplyNameText", "Имя в моём ответе"}, {"chat_serviceBackground", "Фон даты"}, {"chat_serviceText", "Текст даты"}, {"chat_messagePanelBackground", "Поле ввода"}, {"chat_messagePanelText", "Набираемый текст"}, {"chat_messagePanelHint", "Подсказка ввода"}, {"chat_messagePanelIcons", "Значки ввода"}, {"chat_topPanelBackground", "Панель закрепа"}, {"chat_goDownButton", "Кнопка вниз"}, {"chat_inVoiceSeekbarFill", "Чужое голосовое"}, {"chat_outVoiceSeekbarFill", "Моё голосовое"}, {"chat_emojiPanelBackground", "Панель эмодзи"}};
+
+              private void detail(String key, String title) {
+                  try { org.telegram.ui.ActionBar.Theme.class.getField("key_" + key); } catch (Exception e) { return; }
+                  TextView t = label(title, 16);
+                  mark(t, VortexUi.p().getInt("vx_k_" + key, 0));
+                  t.setOnClickListener(v -> {
+                      LinearLayout box = new LinearLayout(ctx);
+                      box.setOrientation(LinearLayout.VERTICAL);
+                      box.setPadding(dp(16), dp(12), dp(16), 0);
+                      final AlertDialog[] dialog = new AlertDialog[1];
+                      LinearLayout row = null;
+                      for (int i = 0; i < palette.length; i++) {
+                          if (i % 5 == 0) {
+                              row = new LinearLayout(ctx);
+                              row.setGravity(Gravity.CENTER);
+                              box.addView(row);
+                          }
+                          final int color = palette[i];
+                          TextView dot = new TextView(ctx);
+                          dot.setText(color == 0 ? "✕" : "");
+                          dot.setGravity(Gravity.CENTER);
+                          GradientDrawable d = round(color == 0 ? 0xff555555 : color, 22);
+                          d.setStroke(dp(1), 0xff888888);
+                          dot.setBackground(d);
+                          LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(44));
+                          lp.setMargins(dp(5), dp(5), dp(5), dp(5));
+                          row.addView(dot, lp);
+                          dot.setOnClickListener(c -> {
+                              pickColor(key, color, t);
+                              dialog[0].dismiss();
+                          });
+                      }
+                      EditText hex = input("#7B2FF7", "");
+                      box.addView(hex);
+                      dialog[0] = new AlertDialog.Builder(ctx).setTitle(title).setView(box).setPositiveButton("HEX", (d, w) -> {
+                          try { pickColor(key, Color.parseColor(hex.getText().toString().trim()), t); }
+                          catch (Exception x) { toast("Неверный HEX"); }
+                      }).show();
+                  });
+                  add(t, title);
+              }
+
+              private void pickColor(String key, int color, TextView t) {
+                  VortexUi.p().edit().putInt("vx_k_" + key, color).apply();
+                  VortexUi.load();
+                  mark(t, color);
+              }
+
+              private void mark(TextView t, int color) {
+                  GradientDrawable d = round(color == 0 ? 0xff444444 : color, 13);
+                  d.setSize(dp(26), dp(26));
+                  d.setStroke(dp(1), 0xff888888);
+                  t.setCompoundDrawablesWithIntrinsicBounds(null, null, d, null);
+              }
+
+              private void lines(LinearLayout l) {
+                  GradientDrawable line = new GradientDrawable();
+                  line.setColor(0xff0c0c0c);
+                  line.setSize(0, dp(1));
+                  l.setDividerDrawable(line);
+                  l.setShowDividers(LinearLayout.SHOW_DIVIDER_MIDDLE);
+              }
+              private int dp(float v) { return AndroidUtilities.dp(v); }
+              private void toast(String s) { Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show(); }
+
+              private GradientDrawable round(int color, int radius) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(dp(radius));
+                  return d;
+              }
+
+              private TextView label(String s, int size) {
+                  TextView t = new TextView(ctx);
+                  t.setText(s);
+                  t.setTextSize(size);
+                  t.setTextColor(0xffffffff);
+                  t.setPadding(dp(12), dp(12), dp(12), dp(12));
+                  return t;
+              }
+
+              private EditText input(String hint, String value) {
+                  EditText e = new EditText(ctx);
+                  e.setHint(hint);
+                  e.setHintTextColor(0xff777777);
+                  e.setTextColor(0xffffffff);
+                  e.setSingleLine(true);
+                  e.setText(value);
+                  return e;
+              }
+
+              private interface Text { void run(String s); }
+
+              private void watch(EditText e, Text after) {
+                  e.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                      public void onTextChanged(CharSequence s, int a, int b, int c) {}
+                      public void afterTextChanged(Editable s) { after.run(s.toString()); }
+                  });
+              }
+
+              private void section(int c, String title) {
+                    cats.add(c);
+                  LinearLayout block = new LinearLayout(ctx);
+                  block.setOrientation(LinearLayout.VERTICAL);
+                  TextView head = label(title, 15);
+                  head.setTextColor(0xffffffff);
+                  head.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                  block.addView(head);
+                  card = new LinearLayout(ctx);
+                  card.setOrientation(LinearLayout.VERTICAL);
+                  card.setPadding(dp(8), dp(4), dp(8), dp(4));
+                  GradientDrawable shade = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xff1e1c26, 0xff17171a});
+                  shade.setCornerRadius(dp(26));
+                  shade.setStroke(dp(1), 0x229b6bff);
+                  card.setBackground(shade);
+                  lines(card);
+                  block.addView(card);
+                  page.addView(block);
+                  blocks.add(block);
+                  index.add(title.toLowerCase());
+              }
+
+              private void add(View v, String words) {
+                  card.addView(v);
+                  index.set(index.size() - 1, index.get(index.size() - 1) + " " + words.toLowerCase());
+              }
+
+              private void filter(String q) {
+                  menu.setVisibility(q.length() == 0 ? View.VISIBLE : View.GONE);
+                  for (int i = 0; i < blocks.size(); i++)
+                      blocks.get(i).setVisibility(q.length() > 0 && index.get(i).contains(q.toLowerCase()) ? View.VISIBLE : View.GONE);
+              }
+
+              private void note(String s) {
+                  TextView t = label(s, 13);
+                  t.setTextColor(0xff8a8a8a);
+                  add(t, "");
+              }
+
+              private void link(String title, Runnable r) {
+                  TextView t = label(title, 16);
+                  t.setOnClickListener(v -> r.run());
+                  add(t, title);
+              }
+
+              private void toggle(String key, String title) {
+                  Switch s = new Switch(ctx);
+                  s.setText(title);
+                  s.setTextSize(16);
+                  s.setTextColor(0xffffffff);
+                  s.setPadding(dp(12), dp(14), dp(12), dp(14));
+                  s.setChecked(VortexUi.p().getBoolean(key, false));
+                  int[][] states = {{android.R.attr.state_checked}, {}};
+                  GradientDrawable track = round(0xffffffff, 14);
+                  track.setSize(dp(48), dp(28));
+                  GradientDrawable knob = round(0xffffffff, 14);
+                  knob.setSize(dp(22), dp(22));
+                  s.setTrackDrawable(track);
+                  s.setThumbDrawable(new android.graphics.drawable.InsetDrawable(knob, dp(3)));
+                  s.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{0xffc8c8c8, 0xff3a3a3a}));
+                  s.setThumbTintList(new android.content.res.ColorStateList(states, new int[]{0xff1a1a1a, 0xff8a8a8a}));
+                  s.setOnCheckedChangeListener((b, on) -> VortexUi.p().edit().putBoolean(key, on).apply());
+                  add(s, title);
+              }
+
+              private void choice(String key, String title, String... values) {
+                  TextView t = label(title + ": " + values[VortexUi.p().getInt(key, 0)], 16);
+                  t.setOnClickListener(v -> {
+                      int next = (VortexUi.p().getInt(key, 0) + 1) % values.length;
+                      VortexUi.p().edit().putInt(key, next).apply();
+                      t.setText(title + ": " + values[next]);
+                  });
+                  add(t, title);
+              }
+
+              private void slider(String key, String title, int def, int max) {
+                  TextView t = label(title + ": " + VortexUi.p().getInt(key, def), 16);
+                  add(t, title);
+                  SeekBar bar = new SeekBar(ctx);
+                  bar.setMax(max);
+                  bar.setProgress(VortexUi.p().getInt(key, def));
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onStartTrackingTouch(SeekBar b) {}
+                      public void onStopTrackingTouch(SeekBar b) {}
+                      public void onProgressChanged(SeekBar b, int value, boolean user) {
+                          VortexUi.p().edit().putInt(key, value).apply();
+                          t.setText(title + ": " + value);
+                      }
+                  });
+                  add(bar, "");
+              }
+
+              private void setColor(String slot, int color) {
+                  VortexUi.p().edit().putInt("vx_c_" + slot, color).apply();
+                  VortexUi.load();
+              }
+
+              private void preset(String title, int... c) {
+                  link(title, () -> {
+                      for (String s : VortexUi.SLOTS) setColor(s, 0);
+                      for (String k : VortexUi.p().getAll().keySet()) if (k.startsWith("vx_k_")) VortexUi.p().edit().remove(k).apply();
+                      for (int i = 0; i < c.length; i++) setColor(VortexUi.SLOTS[i], c[i]);
+                      toast("Тема выбрана. Перезапустите приложение");
+                  });
+              }
+
+              private void colorRow(String slot, String title) {
+                  TextView t = label(title, 16);
+                  add(t, title + " цвет");
+                  LinearLayout row = new LinearLayout(ctx);
+                  HorizontalScrollView sc = new HorizontalScrollView(ctx);
+                  sc.addView(row);
+                  for (int color : palette) {
+                      TextView dot = new TextView(ctx);
+                      dot.setGravity(Gravity.CENTER);
+                      dot.setTextColor(0xffffffff);
+                      dot.setText(color == 0 ? "✕" : "");
+                      GradientDrawable d = round(color == 0 ? 0xff333333 : color, 18);
+                      d.setStroke(dp(1), 0xff777777);
+                      dot.setBackground(d);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
+                      lp.setMargins(dp(5), 0, dp(5), dp(8));
+                      row.addView(dot, lp);
+                      dot.setOnClickListener(v -> {
+                          setColor(slot, color);
+                          t.setTextColor(color == 0 ? 0xffffffff : color | 0xff404040);
+                          toast("Сохранено");
+                      });
+                  }
+                  t.setOnClickListener(v -> {
+                      EditText e = input("#7B2FF7", "");
+                      new AlertDialog.Builder(ctx).setTitle(title).setView(e).setPositiveButton("OK", (d, w) -> {
+                          try { setColor(slot, Color.parseColor(e.getText().toString().trim())); }
+                          catch (Exception x) { toast("Неверный HEX"); }
+                      }).show();
+                  });
+                  add(sc, "");
+              }
+
+              private void icons() {
+                  int[] res = {R.mipmap.ic_launcher, R.mipmap.vx_mono, R.mipmap.vx_fire, R.mipmap.vx_ocean, R.mipmap.vx_gold,
+                          R.mipmap.vx_mint, R.mipmap.vx_bolt, R.mipmap.vx_ghost, R.mipmap.vx_star, R.mipmap.vx_plane,
+                          R.mipmap.vx_heart, R.mipmap.vx_moon, R.mipmap.vx_toxic, R.mipmap.vx_ice, R.mipmap.vx_blood, R.mipmap.vx_white};
+                  LinearLayout row = null;
+                  for (int i = 0; i < res.length; i++) {
+                      if (i % 4 == 0) {
+                          row = new LinearLayout(ctx);
+                          add(row, "иконка");
+                      }
+                      final int n = i;
+                      ImageView img = new ImageView(ctx);
+                      img.setImageResource(res[i]);
+                      img.setPadding(dp(8), dp(8), dp(8), dp(8));
+                      img.setOnClickListener(v -> {
+                          VortexUi.p().edit().putInt("vx_icon", n).apply();
+                          VortexUi.icon(ctx, n);
+                          toast("Иконка изменена");
+                      });
+                      row.addView(img, new LinearLayout.LayoutParams(0, dp(76), 1));
+                  }
+              }
+
+              private void export() {
+                  try {
+                      org.json.JSONObject o = new org.json.JSONObject();
+                      for (Map.Entry<String, ?> e : VortexUi.p().getAll().entrySet())
+                          if (e.getKey().startsWith("vx_")) o.put(e.getKey(), e.getValue());
+                      AndroidUtilities.addToClipboard(o.toString());
+                      toast("Скопировано в буфер");
+                  } catch (Exception x) { toast("Ошибка экспорта"); }
+              }
+
+              private void restore() {
+                  try {
+                      ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                      org.json.JSONObject o = new org.json.JSONObject(cm.getPrimaryClip().getItemAt(0).getText().toString());
+                      SharedPreferences.Editor ed = VortexUi.p().edit();
+                      for (Iterator<String> it = o.keys(); it.hasNext(); ) {
+                          String k = it.next();
+                          Object v = o.get(k);
+                          if (!k.startsWith("vx_")) continue;
+                          if (v instanceof Boolean) ed.putBoolean(k, (Boolean) v);
+                          else if (v instanceof Integer) ed.putInt(k, (Integer) v);
+                          else ed.putString(k, v.toString());
+                      }
+                      ed.commit();
+                      VortexUi.icon(ctx, VortexUi.p().getInt("vx_icon", 0));
+                      restart();
+                  } catch (Exception x) { toast("В буфере нет настроек"); }
+              }
+
+              private void restart() {
+                  VortexUi.p().edit().commit();
+                  Intent i = new Intent(ctx, LaunchActivity.class);
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                  ctx.startActivity(i);
+                  Runtime.getRuntime().exit(0);
+              }
+          }
+          ''', encoding="utf-8")
+
+          # v10: font, texts, app-wide effects, no "Telegram" wording
+          swap(M + "VortexUi.java", "public static String name() {", """public static android.graphics.Typeface font() {
+                  int i = p().getInt("vx_font", 0);
+                  if (i == 5) {
+                      try { return Typeface.createFromFile(new java.io.File(ApplicationLoader.applicationContext.getFilesDir(), "vx_font")); }
+                      catch (Exception e) { return Typeface.DEFAULT; }
+                  }
+                  return Typeface.create(new String[]{"sans-serif", "serif", "monospace", "casual", "cursive"}[Math.max(0, Math.min(i, 4))], 0);
+              }
+              public static String text(String key, String v) {
+                  if (ApplicationLoader.applicationContext == null) return v;
+                  String own = p().getString("vx_t_" + key, "");
+                  return own.length() > 0 ? own : brand(v);
+              }
+              public static String name() {""")
+          swap(M + "LocaleController.java", f"{U}.brand(value)", f"{U}.text(key, value)")
+          swap(M + "VortexUi.java", 'return v.replace("Telegram", name());',
+               'if (v.contains("Telegram Premium") || v.contains("Telegram Stars")) return v;\n        return v.replace("Telegram", name());')
+          for f in Path("TMessagesProj/src/main/res").glob("values*/strings.xml"):
+              t = f.read_text(encoding="utf-8")
+              t = re.sub(r">([^<]*)<", lambda m: ">" + re.sub(r"Telegram(?! Premium| Stars)", "Vortex", m.group(1)) + "<", t)
+              f.write_text(t, encoding="utf-8")
+          Path(M + "VortexFx.java").write_text("""package org.telegram.messenger;
+
+          import android.app.Activity;
+          import android.graphics.*;
+          import android.view.*;
+
+          public class VortexFx {
+              private static boolean on(String k) { return VortexUi.p().getBoolean(k, false); }
+              private static int num(String k, int d) { return VortexUi.p().getInt(k, d); }
+
+              public static void start(Activity a) {
+                  ViewGroup root = (ViewGroup) a.getWindow().getDecorView();
+                  if (root.findViewWithTag("vxfx") != null) return;
+                  Window w = a.getWindow();
+                  if (on("vx_secure")) w.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                  if (on("vx_nostatus")) w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                  if (on("vx_nonav")) root.setSystemUiVisibility(root.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                  if (on("vx_portrait")) a.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                  WindowManager.LayoutParams lp = w.getAttributes();
+                  if (on("vx_bright")) lp.screenBrightness = 1f;
+                  if (on("vx_hz")) lp.preferredRefreshRate = 120f;
+                  w.setAttributes(lp);
+                  if (on("vx_gray") || on("vx_invert")) {
+                      ColorMatrix m = new ColorMatrix();
+                      if (on("vx_gray")) m.setSaturation(0);
+                      if (on("vx_invert")) m.postConcat(new ColorMatrix(new float[]{-1,0,0,0,255, 0,-1,0,0,255, 0,0,-1,0,255, 0,0,0,1,0}));
+                      Paint filter = new Paint();
+                      filter.setColorFilter(new ColorMatrixColorFilter(m));
+                      root.setLayerType(View.LAYER_TYPE_HARDWARE, filter);
+                  }
+                  if (on("vx_intro")) {
+                      root.setAlpha(0f);
+                      root.animate().alpha(1f).setDuration(600).start();
+                  }
+                  final int type = num("vx_fx", 0);
+                  final String own = VortexUi.p().getString("vx_fx_mark", "");
+                  final String water = VortexUi.p().getString("vx_water", "");
+                  final boolean parts = type > 0 && type <= 6 || own.length() > 0;
+                  final int dim = num("vx_dim", 0), warm = num("vx_warm", 0);
+                  final boolean clock = on("vx_clock"), batt = on("vx_batt"), fps = on("vx_fps"), ram = on("vx_ram");
+                  final boolean hud = clock || batt || fps || ram || water.length() > 0;
+                  if (!parts && !hud && dim == 0 && warm == 0) return;
+                  final String mark = own.length() > 0 ? own : new String[]{"", "❄", "♥", "★", "1", "○", "⚡"}[type];
+                  int pick = num("vx_fx_color", 0);
+                  int base = pick > 0 ? new int[]{0, 0xffffff, 0xff4fd8, 0x8ef6ff, 0x39ff14, 0xffd24a}[pick]
+                          : new int[]{0xffffff, 0xffffff, 0xff4fd8, 0xffd24a, 0x39ff14, 0x8ef6ff, 0xc6ff00}[Math.min(type, 6)];
+                  final int color = base | (num("vx_fx_alpha", 30) + 10) * 255 / 100 << 24;
+                  final float speed = 1 + num("vx_fx_speed", 5);
+                  final int size = 6 + num("vx_fx_size", 12);
+                  final float[][] d = new float[parts ? num("vx_fx_count", 25) : 0][3];
+                  for (float[] q : d) {
+                      q[0] = (float) Math.random();
+                      q[1] = (float) Math.random();
+                      q[2] = 0.5f + (float) Math.random();
+                  }
+                  final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  View v = new View(a) {
+                      long last, second;
+                      int frames, rate;
+                      String info = "";
+                      @Override
+                      protected void onDraw(Canvas c) {
+                          long now = System.currentTimeMillis();
+                          float dt = last == 0 ? 0 : Math.min(50, now - last) / 1000f;
+                          last = now;
+                          if (warm > 0) c.drawColor(Color.argb(warm, 255, 140, 0));
+                          if (dim > 0) c.drawColor(Color.argb(dim * 255 / 100, 0, 0, 0));
+                          paint.setColor(color);
+                          for (float[] q : d) {
+                              q[1] = (q[1] + dt * speed * 0.02f * q[2] * (type == 5 ? -1 : 1) + 1f) % 1f;
+                              paint.setTextSize(AndroidUtilities.dp(size) * q[2]);
+                              c.drawText(mark, q[0] * getWidth(), q[1] * getHeight(), paint);
+                          }
+                          if (hud) {
+                              frames++;
+                              if (now - second >= 1000) {
+                                  rate = frames;
+                                  frames = 0;
+                                  second = now;
+                                  StringBuilder t = new StringBuilder(water);
+                                  if (clock) t.append("  ").append(new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date()));
+                                  if (batt) t.append("  ").append(((android.os.BatteryManager) getContext().getSystemService("batterymanager")).getIntProperty(4)).append('%');
+                                  if (fps) t.append("  ").append(rate).append(" FPS");
+                                  if (ram) t.append("  ").append((Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) >> 20).append(" MB");
+                                  info = t.toString();
+                              }
+                              paint.setColor(0xddffffff);
+                              paint.setTextSize(AndroidUtilities.dp(11));
+                              c.drawText(info, AndroidUtilities.dp(10), getHeight() - AndroidUtilities.dp(18), paint);
+                          }
+                          if (parts || fps) postInvalidateOnAnimation();
+                          else if (hud) postInvalidateDelayed(500);
+                      }
+                  };
+                  v.setTag("vxfx");
+                  root.addView(v, new ViewGroup.LayoutParams(-1, -1));
+              }
+          }
+          """, encoding="utf-8")
+          swap(ui + "LaunchActivity.java", "activeInstanceCount++;",
+               "activeInstanceCount++;\n        getWindow().getDecorView().post(() -> org.telegram.messenger.VortexFx.start(this));")
+
+          # v11
+          paths = ["M5,21 V11 a7,7 0 0 1 14,0 V21 l-3,-2 -2,2 -2,-2 -2,2 -2,-2 Z M9,11 h0.1 M15,11 h0.1",
+                   "M12,3 a9,9 0 1 0 0,18 c3,0 0,-4 3,-5 s6,1 6,-4 c0,-5 -4,-9 -9,-9 Z M7,11 h0.1 M10,7 h0.1 M15,7 h0.1",
+                   "M4,4 h16 v16 h-16 Z M4,17 l5,-5 4,4 3,-3 4,4",
+                   "M4,6 h16 M12,6 v14",
+                   "M12,3 l2,6 6,3 -6,2 -2,7 -2,-7 -6,-2 6,-3 Z",
+                   "M4,5 h16 v11 h-9 l-5,4 v-4 h-2 Z",
+                   "M5,8 h4 a3,3 0 0 1 6,0 h4 v4 a3,3 0 0 0 0,6 v2 h-14 Z",
+                   "M7,2 h10 v20 h-10 Z M11,19 h2"]
+          for i, d in enumerate(paths, 1):
+              (res / f"drawable/vx_i{i}.xml").write_text(
+                  '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="26dp" android:height="26dp" android:viewportWidth="24" android:viewportHeight="24">'
+                  f'<path android:strokeColor="#8A8A8A" android:strokeWidth="1.7" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="{d}"/></vector>')
+          names = ["Bolt", "Ghost", "Star", "Plane", "Heart", "Moon", "Toxic", "Ice", "Blood", "White"]
+          entries = "".join(f'VX_{n.upper()}("Vortex{n}", R.drawable.vx_{n.lower()}_bg, R.drawable.vx_{n.lower()}_fg, R.string.vx_icon_{n.lower()}),\n        ' for n in names)
+          inject(ui + "LauncherIconController.java", r'DEFAULT\("DefaultIcon"[^\n]*,\n\s*', lambda m: m.group(0) + entries)
+          strings = res / "values/strings.xml"
+          strings.write_text(strings.read_text(encoding="utf-8").replace("</resources>",
+              "".join(f'<string name="vx_icon_{n.lower()}">{n}</string>\n' for n in names) + "</resources>"), encoding="utf-8")
+          print("Vortex patches applied")
+          PY
+          python3 vortex.py
+
+      - name: Add swap memory
+        run: |
+          sudo fallocate -l 4G /vortex.swap
+          sudo chmod 600 /vortex.swap
+          sudo mkswap /vortex.swap
+          sudo swapon /vortex.swap
+
+      - name: Build APK
+        run: ./gradlew :TMessagesProj_App:assembleAfatRelease --build-cache --stacktrace
+
+      - name: Find and prepare APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          echo "Searching for APK files..."
+          find TMessagesProj_App/build/outputs -type f -name "*.apk" -print
+          APK="$(find TMessagesProj_App/build/outputs -type f -name "*.apk" | head -n 1)"
+          if [ -z "$APK" ]; then
+            echo "::error::Build completed but no APK was found under TMessagesProj_App/build/outputs"
+            exit 1
+          fi
+          cp "$APK" artifact/Vortex-v13.apk
+          echo "Prepared artifact/Vortex-v13.apk"
+          ls -lh artifact/Vortex-v13.apk
+          sha256sum artifact/Vortex-v13.apk | tee artifact/Vortex-v13.apk.sha256
+
+      - name: Upload Vortex APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vortex-v13-APK
+          path: |
+            artifact/Vortex-v13.apk
+            artifact/Vortex-v13.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
