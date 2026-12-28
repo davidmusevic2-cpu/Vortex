@@ -1,0 +1,306 @@
+name: Build Vortex v13
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk
+
+      - name: Get official Telegram 13.4.6
+        uses: actions/checkout@v5
+        with:
+          repository: DrKLO/Telegram
+          ref: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Install Android SDK and NDK
+        run: |
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK" --licenses > /dev/null
+          "$SDK" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Turn Telegram into Vortex
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: |
+          cat > vortex.py <<'PY'
+          import math, os, re
+          from pathlib import Path
+
+          PKG = "com.davidmusevic2.vortex"
+          api_id = os.environ.get("API_ID", "").strip()
+          api_hash = os.environ.get("API_HASH", "").strip()
+          if not api_id.isdigit() or not re.fullmatch(r"[0-9a-f]{32}", api_hash):
+              raise SystemExit("Add secrets API_ID and API_HASH in repository settings")
+
+          def patch(path, pattern, new):
+              p = Path(path)
+              text, n = re.subn(pattern, lambda m: new, p.read_text(encoding="utf-8"))
+              if n == 0:
+                  raise SystemExit(f"Nothing to patch: {path}: {pattern}")
+              p.write_text(text, encoding="utf-8")
+
+          vars_java = "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          patch(vars_java, r"APP_ID = \d+;", f"APP_ID = {api_id};")
+          patch(vars_java, r'(?<![A-Z_])APP_HASH = "[0-9a-f]+";', f'APP_HASH = "{api_hash}";')
+
+          # the app name in every language
+          patch("TMessagesProj/src/main/res/values/strings.xml",
+                r'<string name="AppName">[^<]*</string>', '<string name="AppName">Vortex</string>')
+          for f in Path("TMessagesProj/src/main/res").glob("values*/strings.xml"):
+              text = f.read_text(encoding="utf-8")
+              text = re.sub(r'(<string name="AppName">)[^<]*(</string>)', r"\1Vortex\2", text)
+              text = re.sub(r'(<string name="AppNameBeta">)[^<]*(</string>)', r"\1Vortex Beta\2", text)
+              f.write_text(text, encoding="utf-8")
+
+          patch("gradle.properties", r"APP_PACKAGE=\S+", f"APP_PACKAGE={PKG}")
+          patch("TMessagesProj_App/google-services.json",
+                r'"package_name": "org\.telegram\.messenger"', f'"package_name": "{PKG}"')
+
+          # build only for modern phones (arm64): much faster
+          abis = r'abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"'
+          patch("TMessagesProj_App/build.gradle", abis, 'abiFilters "arm64-v8a"')
+          patch("TMessagesProj/build.gradle", r"defaultConfig \{\n        minSdk 23",
+                'defaultConfig {\n        ndk { abiFilters "arm64-v8a" }\n        minSdk 23')
+
+          # new icon: three-arm vortex on a violet-blue gradient
+          def arm(k):
+              pts = []
+              for i in range(41):
+                  t = i / 40
+                  r = 5 + 23 * t
+                  a = k * 2 * math.pi / 3 + t * 1.45 * math.pi
+                  pts.append(f"{54 + r * math.cos(a):.2f},{54 + r * math.sin(a):.2f}")
+              return "M" + " L".join(pts)
+
+          head = ('<vector xmlns:android="http://schemas.android.com/apk/res/android" '
+                  'android:width="108dp" android:height="108dp" '
+                  'android:viewportWidth="108" android:viewportHeight="108">')
+          fg = head + "".join(
+              f'<path android:pathData="{arm(k)}" android:strokeColor="{c}" '
+              'android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"/>'
+              for k, c in enumerate(["#FFFFFF", "#8EF6FF", "#E0B3FF"])) + "</vector>"
+          bg = ('<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                '<gradient android:angle="315" android:startColor="#7B2FF7" '
+                'android:centerColor="#3A1C9E" android:endColor="#0B1030"/></shape>')
+          icon = ('<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  '<background android:drawable="@drawable/vortex_bg"/>'
+                  '<foreground android:drawable="@drawable/vortex_fg"/>'
+                  '<monochrome android:drawable="@drawable/vortex_fg"/></adaptive-icon>')
+
+          res = Path("TMessagesProj/src/main/res")
+          (res / "drawable/vortex_fg.xml").write_text(fg)
+          (res / "drawable/vortex_bg.xml").write_text(bg)
+          for name in ("ic_launcher", "ic_launcher_round"):
+              (res / f"mipmap-anydpi-v26/{name}.xml").write_text(icon)
+          ui = "TMessagesProj/src/main/java/org/telegram/ui/"
+          # first launch: dark theme
+          patch(ui + "ActionBar/Theme.java",
+                r"applyingTheme = defaultTheme;(?=\s*\} else \{\s*currentDayTheme)",
+                'applyingTheme = themesDict.get("Dark Blue");')
+          intro = ui + "IntroActivity.java"
+          patch(intro, r"titles\[0\] = ssb;", 'titles[0] = "Vortex";')
+          # evening gradient behind the start screen
+          patch(intro, r"fragmentView\.setBackgroundColor\(Theme\.getColor\(Theme\.key_windowBackgroundWhite\)\);",
+                "fragmentView.setBackground(Theme.isCurrentThemeDark()"
+                " ? new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,"
+                " new int[]{0xff0b1030, 0xff2a1458, 0xff6b2c6e})"
+                " : new android.graphics.drawable.ColorDrawable(Theme.getColor(Theme.key_windowBackgroundWhite)));")
+          # Vortex logo with animation instead of the paper plane
+          patch(intro, r"TextureView textureView = new TextureView\(context\);", """TextureView textureView = new TextureView(context);
+                  textureView.setAlpha(0f);
+                  final android.widget.ImageView vortexLogo = new android.widget.ImageView(context);
+                  android.graphics.drawable.GradientDrawable circle = new android.graphics.drawable.GradientDrawable(
+                          android.graphics.drawable.GradientDrawable.Orientation.TL_BR, new int[]{0xff7b2ff7, 0xff3a1c9e, 0xff0b1030});
+                  circle.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                  vortexLogo.setBackground(circle);
+                  vortexLogo.setImageResource(R.drawable.vortex_fg);
+                  vortexLogo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                  frameLayout2.addView(vortexLogo, LayoutHelper.createFrame(150, 150, Gravity.CENTER));
+                  vortexLogo.setScaleX(0f);
+                  vortexLogo.setScaleY(0f);
+                  vortexLogo.animate().scaleX(1f).scaleY(1f).setDuration(900)
+                          .setInterpolator(new android.view.animation.OvershootInterpolator()).start();
+                  android.animation.ObjectAnimator spin = android.animation.ObjectAnimator.ofFloat(vortexLogo, "rotation", 0f, -360f);
+                  spin.setDuration(7000);
+                  spin.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                  spin.setInterpolator(new android.view.animation.LinearInterpolator());
+                  spin.start();""")
+          PREF = 'org.telegram.messenger.MessagesController.getGlobalMainSettings().getBoolean'
+          # "Vortex" instead of the Telegram wordmark in the chat list
+          patch(ui + "DialogsActivity.java",
+                r"SpannableStringBuilder ssb = new SpannableStringBuilder\(getString\(R\.string\.AppName\)\);\s*ssb\.setSpan\(new ImageSpan\(logoDrawable\)[^;]*;",
+                'SpannableStringBuilder ssb = new SpannableStringBuilder("Vortex");')
+          settings = ui + "SettingsActivity.java"
+          patch(settings, r"items\.add\(SettingCell\.Factory\.of\(1, IconBackgroundColors\.BLUE\.top",
+                'items.add(SettingCell.Factory.of(777, 0xFF7B2FF7, 0xFF3A1C9E, R.drawable.settings_features, "Настройки Vortex"));\n'
+                '        items.add(SettingCell.Factory.of(1, IconBackgroundColors.BLUE.top')
+          patch(settings, r"case 1:\s*presentSettingFragment\(new UserInfoActivity\(\)\);",
+                'case 777:\n                presentSettingFragment(new VortexSettingsActivity());\n                break;\n'
+                '            case 1:\n                presentSettingFragment(new UserInfoActivity());')
+          # streamer mode
+          patch(settings, r'sb\.append\(PhoneFormat\.getInstance\(\)\.format\("\+" \+ user\.phone\)\);',
+                f'sb.append({PREF}("vx_hide_phone", false) ? "•••" : PhoneFormat.getInstance().format("+" + user.phone));')
+          patch(settings, r'suggestions\.contains\("VALIDATE_PHONE_NUMBER"\) &&',
+                f'suggestions.contains("VALIDATE_PHONE_NUMBER") && !{PREF}("vx_hide_phone", false) &&')
+          # square avatars
+          cell = ui + "Cells/DialogCell.java"
+          patch(cell, r"avatarImage\.setRoundRadius\(dp\(26\)\);",
+                f'avatarImage.setRoundRadius(dp({PREF}("vx_square", false) ? 12 : 26));')
+          patch(cell, r"avatarImage\.setRoundRadius\(avatarRadius\);",
+                f'avatarImage.setRoundRadius({PREF}("vx_square", false) ? dp(12) : avatarRadius);')
+          # seconds in message time
+          patch(ui + "Cells/ChatMessageCell.java",
+                r"return LocaleController\.getInstance\(\)\.getFormatterDay\(\)\.format\(\(long\) \(message\.messageOwner\.date\) \* 1000\);",
+                f'if ({PREF}("vx_seconds", false)) {{\n'
+                '            return new java.text.SimpleDateFormat("HH:mm:ss").format(new java.util.Date((long) (message.messageOwner.date) * 1000));\n'
+                '        }\n'
+                '        return LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);')
+          G = "org.telegram.messenger.MessagesController.getGlobalMainSettings()"
+          def swap(path, old, new):
+              p = Path(path)
+              current = p.read_text(encoding="utf-8")
+              if old not in current:
+                  if new in current:
+                      print(f"Already applied: {path}")
+                      return
+                  raise SystemExit(f"Expected text not found: {path}: {old[:100]!r}")
+              p.write_text(current.replace(old, new), encoding="utf-8")
+
+          swap(ui + "DialogsActivity.java", 'new SpannableStringBuilder("Vortex");',
+               f'new SpannableStringBuilder({G}.getString("vx_title", "Vortex"));')
+          cell = ui + "Cells/DialogCell.java"
+          R3 = f'dp(new int[]{{26, 18, 8}}[{G}.getInt("vx_shape", 0)])'
+          swap(cell, f'dp({G}.getBoolean("vx_square", false) ? 12 : 26)', R3)
+          swap(cell, f'{G}.getBoolean("vx_square", false) ? dp(12) : avatarRadius',
+               f'{G}.getInt("vx_shape", 0) == 0 ? avatarRadius : {R3}')
+          # message font
+          swap(ui + "ActionBar/Theme.java", "chat_msgTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);",
+               "chat_msgTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);\n"
+               f'                chat_msgTextPaint.setTypeface({"org.telegram.messenger.VortexUi"}.font());')
+          swap(ui + "LaunchActivity.java", "activeInstanceCount++;",
+               f'activeInstanceCount++;\n        if ({G}.getBoolean("vx_awake", false)) getWindow().addFlags(128);')
+          # crash log, readable in Vortex settings
+          swap("TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java",
+               "applicationLoaderInstance = this;",
+               '''applicationLoaderInstance = this;
+                  final Thread.UncaughtExceptionHandler vxOld = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                      getSharedPreferences("vortex_crash", 0).edit().putString("log", android.util.Log.getStackTraceString(e)).commit();
+                      if (vxOld != null) vxOld.uncaughtException(t, e);
+                  });''')
+
+          M = "TMessagesProj/src/main/java/org/telegram/messenger/"
+          U = "org.telegram.messenger.VortexUi"
+          Path(M + "VortexUi.java").write_text('''package org.telegram.messenger;
+
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.*;
+          import android.graphics.drawable.BitmapDrawable;
+
+          public class VortexUi {
+              private static String name;
+              public static SharedPreferences p() { return MessagesController.getGlobalMainSettings(); }
+              public static String name() {
+                  if (name == null) {
+                      String s = p().getString("vx_name", "").trim();
+                      name = s.length() == 0 ? "Vortex" : s;
+                  }
+                  return name;
+              }
+              public static String brand(String v) {
+                  if (ApplicationLoader.applicationContext == null || v == null || v.indexOf("Telegram") < 0) return v;
+                  return v.replace("Telegram", name());
+              }
+              public static BitmapDrawable logo(Context c) {
+                  Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  t.setColor(-1);
+                  t.setTextSize(AndroidUtilities.dp(22));
+                  t.setTypeface(AndroidUtilities.bold());
+                  Bitmap b = Bitmap.createBitmap((int) t.measureText(name()) + 2, AndroidUtilities.dp(28), Bitmap.Config.ARGB_8888);
+                  new Canvas(b).drawText(name(), 0, AndroidUtilities.dp(22), t);
+                  return new BitmapDrawable(c.getResources(), b);
+              }
+              public static void icon(Context c, int sel) {
+                  String[] names = {"DefaultIcon", "VortexMono", "VortexFire", "VortexOcean", "VortexGold", "VortexMint",
+                      "VortexBolt", "VortexGhost", "VortexStar", "VortexPlane", "VortexHeart", "VortexMoon",
+                      "VortexToxic", "VortexIce", "VortexBlood", "VortexWhite"};
+                  for (int i = 0; i < names.length; i++) {
+                      c.getPackageManager().setComponentEnabledSetting(
+                              new ComponentName(c.getPackageName(), "org.telegram.messenger." + names[i]),
+                              i == sel ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                              PackageManager.DONT_KILL_APP);
+                  }
+              }
+          }
+          ''', encoding="utf-8")
+          # "Telegram" -> your name in all interface texts and in the title beside stories
+          swap(M + "LocaleController.java", '''return "LOC_ERR:" + key;
+                  }
+                  return value;''', f'''return "LOC_ERR:" + key;
+                  }}
+                  return {U}.brand(value);''')
+          swap(ui + "Stories/DialogStoriesCell.java", "telegramLogoView.setImageResource(R.drawable.telegram_logo_2);",
+               f"telegramLogoView.setImageDrawable({U}.logo(getContext()));")
+          swap(ui + "DialogsActivity.java", f'{G}.getString("vx_title", "Vortex")', f"{U}.name()")
+          # avatar rounding slider
+          swap(cell, f'{G}.getInt("vx_shape", 0) == 0 ? avatarRadius : {R3}',
+               f'{G}.getInt("vx_radius", 26) == 26 ? avatarRadius : dp({G}.getInt("vx_radius", 26))')
+          swap(cell, R3, f'dp({G}.getInt("vx_radius", 26))')
+          swap(ui + "Stories/StoriesController.java", "return (dialogListStories != null && dialogListStories.size() > 0) || hasSelfStories();",
+               f'return !{G}.getBoolean("vx_hide_stories", false) && ((dialogListStories != null && dialogListStories.size() > 0) || hasSelfStories());')
+          # two more launcher icons
+          swap(ui + "LauncherIconController.java", "public static void tryFixLauncherIconIfNeeded() {",
+               f'public static void tryFixLauncherIconIfNeeded() {{\n        if ({G}.getInt("vx_icon", 0) != 0) return;')
+          aliases = ""
+          for cls, icon_name, colors, top, bottom in (
+                  ("VortexMono", "vx_mono", ["#FFFFFF", "#BBBBBB", "#777777"], "#222222", "#000000"),
+                  ("VortexFire", "vx_fire", ["#FFFFFF", "#FFD166", "#FF6B6B"], "#D7263D", "#1A0508")):
+              (res / f"drawable/{icon_name}_fg.xml").write_text(head + "".join(
+                  f'<path android:pathData="{arm(k)}" android:strokeColor="{c}" android:strokeWidth="6" android:strokeLineCap="round"/>'
+                  for k, c in enumerate(colors)) + "</vector>")
+              (res / f"drawable/{icon_name}_bg.xml").write_text(
+                  '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<gradient android:angle="270" android:startColor="{top}" android:endColor="{bottom}"/></shape>')
+              (res / f"mipmap-anydpi-v26/{icon_name}.xml").write_text(
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<background android:drawable="@drawable/{icon_name}_bg"/><foreground android:drawable="@drawable/{icon_name}_fg"/></adaptive-icon>')
+              aliases += (f'<activity-alias android:name="org.telegram.messenger.{cls}" android:enabled="false" android:exported="true" '
+                          f'android:icon="@mipmap/{icon_name}" android:roundIcon="@mipmap/{icon_name}" android:targetActivity="org.telegram.ui.LaunchActivity">'
+                          '<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity-alias>\n        ')
+          patch("TMessagesProj/src/main/AndroidManifest.xml",
+                r'<activity-alias(?=\s+android:enabled="true"\s+android:name="org\.telegram\.messenger\.DefaultIcon")',
+                aliases + "<activity-alias")
+          swap(ui + "SettingsActivity.java", 'R.drawable.settings_features, "Настройки Vortex"));',
+               'R.drawable.settings_features, "Настройки Vortex"));\n        items.add(UItem.asShadow(null));')
+
+          # three more icons
+          aliases = ""
+          extra = ""
+          for cls, icon_name, colors, top, bottom in (
+                  ("VortexOcean", "vx_ocean", ["#FFFFFF", "#8EF6FF", "#4DA8FF"], "#0A6CFF", "#02132B"),
+                  ("VortexGold", "vx_gold", ["#FFF4C2", "#FFD24A", "#C9921A"], "#2A2108", "#000000"),
+                  ("VortexMint", "vx_mint", ["#FFFFFF", "#B8FFD9", "#3DDC97"], "#0F6B4F", "#031A13")):
+              (res / f"drawable/{icon_name}_fg.xml").write_text(head + "".join(
+                  f'<path android:pathData="{arm(k)}" android:strokeColor="{c}" android:strokeWidth="6" android:strokeLineCap="round"/>'
+                  for k, c in enumerate(colors)) + "</vector>")
+              (res / f"drawable/{icon_name}_bg.xml").write_text(
+                  '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<gradient android:angle="270" android:startColor="{top}" android:endColor="{bottom}"/></shape>')
+              (res / f"mipmap-anydpi-v26/{icon_name}.xml").write_text(
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+                  f'<background android:drawable="@drawable/{icon_name}_bg"/><foreground android:drawable="@drawable/{icon_name}_fg"/></adaptive-icon>')
+              aliases += (f'<activity-alias android:name="org.telegram.messenger.{cls}" android:enabled="false" a
